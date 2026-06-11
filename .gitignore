@@ -1,0 +1,5 @@
+# WireGuard configs contain the Mullvad private key — never commit them
+mullvad*.conf
+se-configs/
+*.zip
+.DS_Store
