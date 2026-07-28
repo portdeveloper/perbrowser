@@ -7,7 +7,7 @@ other VPNs) stays untouched. No root, no kernel extensions.
 ![Two browser windows side by side, each showing a different country on an IP-check site](assets/hero.png)
 
 ```sh
-brew install port/tap/perbrowser
+brew install portdeveloper/tap/perbrowser
 perbrowser add sweden ~/Downloads/se-sto-wg-001.conf --browser brave
 # → launch "Sweden (VPN)" from Spotlight. That's it.
 ```
@@ -61,13 +61,13 @@ The three flags are the whole leak story:
 ## Install
 
 ```sh
-brew install port/tap/perbrowser
+brew install portdeveloper/tap/perbrowser
 ```
 
 Or without Homebrew — it's a single POSIX shell script:
 
 ```sh
-git clone https://github.com/port/perbrowser && cd perbrowser
+git clone https://github.com/portdeveloper/perbrowser && cd perbrowser
 ./perbrowser add …
 ```
 
