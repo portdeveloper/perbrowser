@@ -1,0 +1,346 @@
+#!/bin/sh
+# perbrowser — one VPN per browser.
+# Manages N isolated Chromium-family browser instances, each routed through
+# its own userspace WireGuard tunnel (wireproxy) exposing a local SOCKS5 port.
+# No root, no kernel extensions, no interference with other VPNs.
+#
+# Usage:
+#   perbrowser add <name> <wg.conf> [--browser brave|chrome|edge|chromium]
+#   perbrowser list
+#   perbrowser rm <name> [--keep-profile]
+set -eu
+
+WIREPROXY_VERSION="v1.1.2"
+WIREPROXY_SHA256_ARM64="30c6cd19221f1fc37c6c0ccf4efedb8c727d358846463c8f68b8b9931eefe35a"
+WIREPROXY_SHA256_AMD64="044db5c94e1558845f793542f26d490a369f50b422c0b5d6f59f341e0d498b68"
+
+ROOT="$HOME/.config/perbrowser"
+BIN_DIR="$HOME/.local/bin"
+AGENTS="$HOME/Library/LaunchAgents"
+APPS="$HOME/Applications"
+PORT_BASE=1080
+
+die() { printf 'perbrowser: %s\n' "$*" >&2; exit 1; }
+info() { printf '==> %s\n' "$*"; }
+
+usage() {
+    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-0}"
+}
+
+# ---------- helpers ----------
+
+validate_name() {
+    case "$1" in
+        *[!a-z0-9-]*|'') die "name must be lowercase letters, digits, hyphens: '$1'" ;;
+    esac
+}
+
+label_for() { printf 'com.perbrowser.%s' "$1"; }
+
+# "work" -> "Work (VPN)"
+app_name_for() {
+    first=$(printf '%s' "$1" | cut -c1 | tr '[:lower:]' '[:upper:]')
+    rest=$(printf '%s' "$1" | cut -c2-)
+    printf '%s%s (VPN)' "$first" "$rest"
+}
+
+browser_app_for() {
+    case "$1" in
+        brave)    printf 'Brave Browser' ;;
+        chrome)   printf 'Google Chrome' ;;
+        edge)     printf 'Microsoft Edge' ;;
+        chromium) printf 'Chromium' ;;
+        *) die "unsupported browser '$1' (brave|chrome|edge|chromium)" ;;
+    esac
+}
+
+state_get() { # state_get <name> <key>
+    sed -n "s/^$2=//p" "$ROOT/$1/state"
+}
+
+port_in_use() { # true if something listens on the port or an instance claims it
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1 && return 0
+    for s in "$ROOT"/*/state; do
+        [ -f "$s" ] || continue
+        [ "$(sed -n 's/^port=//p' "$s")" = "$1" ] && return 0
+    done
+    return 1
+}
+
+next_free_port() {
+    p=$PORT_BASE
+    while port_in_use "$p"; do
+        p=$((p + 1))
+        [ "$p" -gt $((PORT_BASE + 100)) ] && die "no free port in $PORT_BASE-$p"
+    done
+    printf '%s' "$p"
+}
+
+install_wireproxy() {
+    [ -x "$BIN_DIR/wireproxy" ] && return 0
+    case "$(uname -m)" in
+        arm64)  arch=darwin_arm64; sha=$WIREPROXY_SHA256_ARM64 ;;
+        x86_64) arch=darwin_amd64; sha=$WIREPROXY_SHA256_AMD64 ;;
+        *) die "unsupported architecture: $(uname -m)" ;;
+    esac
+    info "Installing wireproxy $WIREPROXY_VERSION ($arch)"
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    curl -fsSL -o "$tmp/wireproxy.tar.gz" \
+        "https://github.com/windtf/wireproxy/releases/download/$WIREPROXY_VERSION/wireproxy_${arch}.tar.gz"
+    printf '%s  %s\n' "$sha" "$tmp/wireproxy.tar.gz" | shasum -a 256 -c - >/dev/null \
+        || die "wireproxy checksum mismatch — refusing to install"
+    tar xzf "$tmp/wireproxy.tar.gz" -C "$tmp" wireproxy
+    mkdir -p "$BIN_DIR"
+    mv "$tmp/wireproxy" "$BIN_DIR/wireproxy"
+    chmod +x "$BIN_DIR/wireproxy"
+    rm -rf "$tmp"
+    trap - EXIT
+}
+
+# Prints "IP COUNTRY" via the instance's SOCKS5 port, or fails.
+exit_ip() { # exit_ip <port> [timeout]
+    out=$(curl -s --max-time "${2:-10}" --proxy "socks5h://127.0.0.1:$1" \
+        https://ipinfo.io/json) || return 1
+    ip=$(printf '%s' "$out" | sed -n 's/.*"ip"[^"]*"\([^"]*\)".*/\1/p')
+    country=$(printf '%s' "$out" | sed -n 's/.*"country"[^"]*"\([^"]*\)".*/\1/p')
+    [ -n "$ip" ] || return 1
+    printf '%s %s' "$ip" "${country:-?}"
+}
+
+agent_state() { # loaded+running | loaded | not loaded
+    if out=$(launchctl print "gui/$(id -u)/$(label_for "$1")" 2>/dev/null); then
+        if printf '%s' "$out" | grep -q 'state = running'; then
+            printf 'running'
+        else
+            printf 'loaded'
+        fi
+    else
+        printf 'not loaded'
+    fi
+}
+
+# ---------- add ----------
+
+cmd_add() {
+    name=""; conf=""; browser="brave"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --browser) [ $# -ge 2 ] || die "--browser needs a value"; browser=$2; shift 2 ;;
+            -*) die "unknown option '$1'" ;;
+            *) if [ -z "$name" ]; then name=$1
+               elif [ -z "$conf" ]; then conf=$1
+               else die "unexpected argument '$1'"; fi; shift ;;
+        esac
+    done
+    [ -n "$name" ] && [ -n "$conf" ] || usage 1
+    validate_name "$name"
+    browser_app=$(browser_app_for "$browser")
+    [ -d "$ROOT/$name" ] && die "instance '$name' already exists (perbrowser rm $name first)"
+    [ -f "$conf" ] || die "no such file: $conf"
+
+    # 1. Validate the WireGuard conf.
+    grep -q '^[[:space:]]*PrivateKey[[:space:]]*=' "$conf" || die "$conf has no PrivateKey — not a WireGuard config?"
+    grep -q '^[[:space:]]*Endpoint[[:space:]]*=' "$conf" || die "$conf has no Endpoint — not a WireGuard config?"
+    perms=$(stat -f '%Lp' "$conf")
+    case "$perms" in
+        *00) ;; # only the owner has access
+        *) printf 'warning: %s is accessible by others (mode %s) — it contains a private key\n' "$conf" "$perms" >&2 ;;
+    esac
+
+    # 2. Allocate a port.
+    port=$(next_free_port)
+    info "Instance '$name': $browser on SOCKS5 port $port"
+
+    # 3. wireproxy binary (pinned, checksummed).
+    install_wireproxy
+
+    # 4. Instance dir: wg.conf (600), wireproxy.conf, state.
+    dir="$ROOT/$name"
+    mkdir -p "$dir"
+    chmod 700 "$ROOT" "$dir"
+    cp "$conf" "$dir/wg.conf"
+    chmod 600 "$dir/wg.conf"
+    cat > "$dir/wireproxy.conf" <<EOF
+WGConfig = $dir/wg.conf
+
+[Socks5]
+BindAddress = 127.0.0.1:$port
+EOF
+    cat > "$dir/state" <<EOF
+port=$port
+browser=$browser
+created=$(date +%Y-%m-%dT%H:%M:%S)
+EOF
+
+    # 5. launchd agent (KeepAlive, logs in the instance dir).
+    label=$(label_for "$name")
+    mkdir -p "$AGENTS"
+    cat > "$AGENTS/$label.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$label</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>$BIN_DIR/wireproxy</string>
+		<string>-c</string>
+		<string>$dir/wireproxy.conf</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardOutPath</key>
+	<string>$dir/wireproxy.log</string>
+	<key>StandardErrorPath</key>
+	<string>$dir/wireproxy.log</string>
+</dict>
+</plist>
+EOF
+    info "Loading launchd agent $label"
+    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$AGENTS/$label.plist"
+
+    # 6. Launcher app in ~/Applications.
+    app_name=$(app_name_for "$name")
+    app="$APPS/$app_name.app"
+    rm -rf "$app"
+    mkdir -p "$app/Contents/MacOS"
+    cat > "$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>$app_name</string>
+	<key>CFBundleDisplayName</key>
+	<string>$app_name</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.perbrowser.$name</string>
+	<key>CFBundleExecutable</key>
+	<string>launcher</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleVersion</key>
+	<string>1.0</string>
+	<key>LSUIElement</key>
+	<true/>
+</dict>
+</plist>
+EOF
+    cat > "$app/Contents/MacOS/launcher" <<EOF
+#!/bin/sh
+# Generated by perbrowser for instance '$name'. Do not edit; rm + add instead.
+# Isolated profile hardwired to the wireproxy SOCKS5 tunnel; WebRTC pinned to
+# proxied transports so voice/video can't leak the real IP.
+exec open -na "$browser_app" --args \\
+  --user-data-dir="$dir/profile" \\
+  --proxy-server="socks5://127.0.0.1:$port" \\
+  --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \\
+  --force-webrtc-ip-handling-policy=disable_non_proxied_udp
+EOF
+    chmod +x "$app/Contents/MacOS/launcher"
+
+    # 7. Verify real traffic through the tunnel.
+    info "Verifying tunnel (up to 30s)"
+    tries=0; result=""
+    while [ $tries -lt 6 ]; do
+        sleep 3
+        if result=$(exit_ip "$port" 8); then break; fi
+        tries=$((tries + 1))
+    done
+    if [ -z "$result" ]; then
+        printf 'perbrowser: tunnel is NOT passing traffic on port %s.\n' "$port" >&2
+        printf 'Check %s/wireproxy.log — the key may be rotated or the endpoint unreachable.\n' "$dir" >&2
+        exit 1
+    fi
+    info "Tunnel up: exit $result"
+    info "Done. Launch '$app_name' from Spotlight."
+
+    # The source conf contains a private key; offer to remove it.
+    if [ -t 0 ]; then
+        printf 'Delete the source config %s (contains a private key)? [y/N] ' "$conf"
+        read -r ans
+        case "$ans" in
+            y|Y) rm -P "$conf" 2>/dev/null || rm -f "$conf"; info "Deleted $conf" ;;
+        esac
+    else
+        printf 'Note: %s still contains a private key — consider deleting it.\n' "$conf"
+    fi
+}
+
+# ---------- list ----------
+
+cmd_list() {
+    found=0
+    fmt='%-12s %-10s %-6s %-11s %s\n'
+    for dir in "$ROOT"/*/; do
+        [ -f "$dir/state" ] || continue
+        if [ $found -eq 0 ]; then
+            # shellcheck disable=SC2059
+            printf "$fmt" NAME BROWSER PORT AGENT TUNNEL
+            found=1
+        fi
+        name=$(basename "$dir")
+        port=$(state_get "$name" port)
+        browser=$(state_get "$name" browser)
+        agent=$(agent_state "$name")
+        tunnel=$(exit_ip "$port" 8) || tunnel="DEAD"
+        # shellcheck disable=SC2059
+        printf "$fmt" "$name" "$browser" "$port" "$agent" "$tunnel"
+    done
+    [ $found -eq 1 ] || printf 'No instances. Try: perbrowser add <name> <wg.conf>\n'
+}
+
+# ---------- rm ----------
+
+cmd_rm() {
+    name=""; keep_profile=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --keep-profile) keep_profile=1; shift ;;
+            -*) die "unknown option '$1'" ;;
+            *) [ -z "$name" ] || die "unexpected argument '$1'"; name=$1; shift ;;
+        esac
+    done
+    [ -n "$name" ] || usage 1
+    validate_name "$name"
+    dir="$ROOT/$name"
+    [ -d "$dir" ] || die "no such instance: $name"
+
+    label=$(label_for "$name")
+    info "Removing instance '$name'"
+    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    rm -f "$AGENTS/$label.plist"
+    rm -rf "$APPS/$(app_name_for "$name").app"
+    if [ $keep_profile -eq 1 ]; then
+        for f in "$dir"/*; do
+            [ "$(basename "$f")" = "profile" ] && continue
+            rm -rf "$f"
+        done
+        info "Kept profile at $dir/profile"
+    else
+        rm -rf "$dir"
+    fi
+    info "Removed."
+}
+
+# ---------- main ----------
+
+[ "$(uname)" = "Darwin" ] || die "macOS only (v1)"
+cmd="${1:-}"
+[ -n "$cmd" ] || usage 1
+shift
+case "$cmd" in
+    add)  cmd_add "$@" ;;
+    list) cmd_list "$@" ;;
+    rm)   cmd_rm "$@" ;;
+    help|-h|--help) usage 0 ;;
+    *) die "unknown command '$cmd' (add|list|rm)" ;;
+esac
