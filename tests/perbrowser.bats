@@ -69,6 +69,12 @@ add_instance() { # add_instance [name] [browser]
     [[ "$output" == *"perbrowser add"* ]]
 }
 
+@test "version prints the version" {
+    run "$PB" version
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ ^perbrowser\ [0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+
 @test "rejects invalid instance name" {
     run "$PB" add "Bad_Name" "$CONF"
     [ "$status" -eq 1 ]

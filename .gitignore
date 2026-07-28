@@ -1,5 +1,8 @@
-# WireGuard configs contain the Mullvad private key — never commit them
-mullvad*.conf
+# WireGuard configs contain private keys — never commit them
+*.conf
 se-configs/
 *.zip
 .DS_Store
+
+# Local launch/release drafts — not part of the public repo
+launch/

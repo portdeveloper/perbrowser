@@ -1,9 +1,0 @@
-#!/bin/sh
-# Brave instance routed through Mullvad (wireproxy SOCKS5 on 127.0.0.1:1080).
-# Uses its own profile in ~/.brave-mullvad — normal Brave is unaffected.
-# WebRTC is pinned to proxied transports so voice/video can't leak the real IP.
-exec open -na "Brave Browser" --args \
-  --user-data-dir="$HOME/.brave-mullvad" \
-  --proxy-server="socks5://127.0.0.1:1080" \
-  --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \
-  --force-webrtc-ip-handling-policy=disable_non_proxied_udp

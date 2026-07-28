@@ -1,131 +1,170 @@
-# Browser-only Mullvad VPN alongside Tailscale (macOS)
+# perbrowser
 
-Mullvad routes **one Brave instance** (for Discord); **everything else** — including
-Tailscale and the work VPS — uses the normal connection, untouched.
+**One VPN per browser.** Give a single browser its own WireGuard exit —
+cookies, DNS, and WebRTC included — while the rest of your Mac (and your
+other VPNs) stays untouched. No root, no kernel extensions.
 
-Set up 2026-06-11 on macOS 26.5.1 (Apple Silicon) with wireproxy v1.1.2,
-exiting via Mullvad Stockholm (`se-sto-wg-001`).
+![Two browser windows side by side, each showing a different country on an IP-check site](assets/hero.png)
 
-## The problem
+```sh
+brew install port/tap/perbrowser
+perbrowser add sweden ~/Downloads/se-sto-wg-001.conf --browser brave
+# → launch "Sweden (VPN)" from Spotlight. That's it.
+```
 
-- Tailscale is the system VPN for work (work VPS access). **Not tailnet admin** —
-  can't add machines or exit nodes, so the Tailscale Mullvad add-on is unavailable.
-- Discord is blocked on the local network; it needs to go through Mullvad.
-- Mullvad must affect *only* one browser, not the system.
+Works with any WireGuard `.conf` — Mullvad, Proton, IVPN, self-hosted.
+This is not a Mullvad tool.
 
-Why the obvious routes fail:
+## Why
 
-- **Mullvad app split tunneling is exclude-only** — it can pull apps *out* of the
-  tunnel but deliberately doesn't support "tunnel only these apps"
-  ([their docs](https://mullvad.net/en/help/split-tunneling-with-the-mullvad-app)).
-- **Running the Mullvad app alongside Tailscale** = two VPN network extensions
-  fighting over routes/DNS. The thing most likely to break is work access.
+macOS has no good app-level split tunneling:
+
+- **VPN apps** tunnel your whole machine. Their split tunneling is absent or
+  exclude-only on macOS, and two VPN network extensions (say, Mullvad plus
+  Tailscale) fight over routes and DNS.
+- **Proxy extensions** leak WebRTC, share your normal browser's cookies, and
+  need a proxy endpoint you still have to build yourself.
+- **VMs / separate user accounts** work, but are heavyweight and awkward.
+
+perbrowser takes the boring, robust path: a userspace WireGuard client
+([wireproxy](https://github.com/windtf/wireproxy)) exposes the tunnel as a
+SOCKS5 proxy on loopback — no network interface, no route changes, just an
+ordinary process making outbound UDP — and a dedicated browser profile is
+*born* pointing at it via command-line flags a website can't undo.
 
 ## How it works
 
-[wireproxy](https://github.com/windtf/wireproxy) speaks WireGuard **entirely in
-userspace** and exposes the tunnel as a SOCKS5 proxy on `127.0.0.1:1080`
-(loopback only — not reachable from the LAN). It creates no network interface,
-changes no routes, no DNS, no network extension. To macOS and Tailscale it's just
-an ordinary process making outbound UDP.
-
 ```
-normal apps ──────────────► default route (Tailscale untouched)
+normal apps ─────────────────► default route (Tailscale etc. untouched)
 
-"Discord Brave" ──socks5──► wireproxy ──WireGuard/UDP──► Mullvad relay ──► internet
-(own profile)   127.0.0.1:1080  (userspace, launchd)      (Stockholm)
+sweden ── wireproxy (launchd) ── SOCKS5 127.0.0.1:1080 ── WireGuard/UDP ─► 🇸🇪
+us     ── wireproxy (launchd) ── SOCKS5 127.0.0.1:1081 ── WireGuard/UDP ─► 🇺🇸
+
+"Sweden (VPN)".app  →  brave --user-data-dir=…/sweden/profile
+                             --proxy-server=socks5://127.0.0.1:1080
+                             --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"
+                             --force-webrtc-ip-handling-policy=disable_non_proxied_udp
 ```
 
-The dedicated Brave instance proxies **everything including DNS** through the
-tunnel and pins WebRTC to proxied transports so it can never leak the real IP.
+Each instance is fully independent: its own tunnel process (supervised by
+launchd, auto-restarts, starts at login), its own port, its own browser
+profile, its own Spotlight-launchable app in `~/Applications`.
 
-## File inventory
+The three flags are the whole leak story:
 
-| Path | What |
+| Flag | What it prevents |
 |---|---|
-| `~/.local/bin/wireproxy` | wireproxy binary (v1.1.2, darwin_arm64, checksum-verified) |
-| `~/.config/wireproxy/wireproxy.conf` | wireproxy config (SOCKS5 bind + pointer to WG config) |
-| `~/.config/wireproxy/mullvad.conf` | **SECRET** — active Mullvad WireGuard config (chmod 600, NEVER commit) |
-| `~/.config/wireproxy/se-configs/` | **SECRET** — all 36 Swedish server configs (same key, different relays) |
-| `~/.config/wireproxy/wireproxy.log` | runtime log |
-| `~/Library/LaunchAgents/com.wireproxy.mullvad.plist` | launchd agent: starts at login, auto-restarts |
-| `~/.local/bin/discord-brave` | launcher script for the proxied Brave instance |
-| `~/Applications/Discord Brave.app` | Spotlight-launchable wrapper around the script |
-| `~/.brave-mullvad/` | the proxied Brave instance's profile (created on first launch) |
+| `--proxy-server=socks5://…` | traffic bypassing the tunnel |
+| `--host-resolver-rules="MAP * ~NOTFOUND , …"` | DNS resolving locally — names resolve *through* the tunnel |
+| `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` | WebRTC voice/video exposing your real IP |
 
-Secret-free copies of the deployed files live in [`files/`](files/) in this repo.
-
-## Fresh install (new machine)
-
-1. Log in at <https://mullvad.net/account> → WireGuard configuration → pick a
-   location → download the `.conf`. (Each generated key = 1 of 5 device slots.)
-2. Place it at `~/.config/wireproxy/mullvad.conf`, `chmod 600` it.
-3. Run [`./install.sh`](install.sh) — it downloads wireproxy (pinned version +
-   SHA-256), installs the files from `files/` (rewriting `/Users/port` to your
-   `$HOME`), creates the app bundle, loads the LaunchAgent, and runs the
-   verification curl.
-
-Intel Mac: change `darwin_arm64` and the checksum in `install.sh`.
-
-## Daily use
-
-- Launch **"Discord Brave"** from Spotlight (or `~/.local/bin/discord-brave`).
-- Sign into Discord there. Sanity-check any time: <https://am.i.mullvad.net>
-  should say Mullvad in that window, and your real IP in normal Brave.
-
-## Operations
+## Install
 
 ```sh
-# Is it running?
-launchctl print gui/$(id -u)/com.wireproxy.mullvad | grep -E "state|pid"
-tail -20 ~/.config/wireproxy/wireproxy.log
-
-# Verify the tunnel end-to-end
-curl -s --proxy socks5h://127.0.0.1:1080 https://am.i.mullvad.net/json
-
-# Switch server (e.g. to Gothenburg)
-ls ~/.config/wireproxy/se-configs/
-cp ~/.config/wireproxy/se-configs/se-got-wg-001.conf ~/.config/wireproxy/mullvad.conf
-launchctl kickstart -k gui/$(id -u)/com.wireproxy.mullvad
-
-# Restart / stop / start
-launchctl kickstart -k gui/$(id -u)/com.wireproxy.mullvad
-launchctl bootout   gui/$(id -u)/com.wireproxy.mullvad
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.wireproxy.mullvad.plist
+brew install port/tap/perbrowser
 ```
 
-## Uninstall
+Or without Homebrew — it's a single POSIX shell script:
 
 ```sh
-launchctl bootout gui/$(id -u)/com.wireproxy.mullvad
-rm ~/Library/LaunchAgents/com.wireproxy.mullvad.plist
-rm -rf ~/.config/wireproxy ~/.brave-mullvad
-rm ~/.local/bin/wireproxy ~/.local/bin/discord-brave
-rm -rf ~/Applications/"Discord Brave.app"
-# then revoke the device at https://mullvad.net/account
+git clone https://github.com/port/perbrowser && cd perbrowser
+./perbrowser add …
 ```
+
+The only binary dependency, wireproxy, is downloaded on first `add` from its
+pinned release and verified against a hardcoded SHA256 before it ever runs.
+
+**Requirements:** macOS (Apple Silicon or Intel), a Chromium-family browser
+(Brave, Chrome, Edge, Chromium), and a WireGuard `.conf` from your provider
+(e.g. Mullvad: account page → WireGuard configuration → download).
+
+## Commands
+
+```
+perbrowser add <name> <wg.conf> [--browser brave|chrome|edge|chromium]
+perbrowser list
+perbrowser update-config <name> <new.conf>
+perbrowser doctor [name]
+perbrowser rm <name> [--keep-profile]
+```
+
+**`add`** builds the whole stack — tunnel daemon, launchd agent, launcher
+app — then proves it works by fetching your exit IP through the proxy. If
+real traffic doesn't flow, it fails loudly.
+
+**`list`** shows every instance with a *live* tunnel check:
+
+```
+NAME         BROWSER    PORT   AGENT       TUNNEL
+sweden       brave      1080   running     185.65.135.1 SE
+us           chrome     1081   running     170.62.100.18 US
+```
+
+**`update-config`** is for key rotation (e.g. you deleted a device on your
+provider's dashboard): swap in the new `.conf`, restart, re-verify. One
+command, ~15 seconds.
+
+**`doctor`** checks each instance end to end — agent loaded, process
+running, port listening, file permissions, real traffic flowing, DNS
+through the tunnel, launcher flags intact. Safe fixes are applied
+automatically; destructive ones are printed for you to run. It exists
+because a rotated/deleted WireGuard key still *logs* handshakes — the only
+honest health check is real traffic through the proxy, so that's what
+perbrowser always tests.
+
+## Security posture
+
+- Your `.conf` (which contains a private key) is stored `chmod 600` in a
+  `700` directory. `add` and `update-config` offer to delete the source
+  file from `~/Downloads` every time.
+- wireproxy is version-pinned and SHA256-verified; it is never auto-updated
+  silently.
+- The SOCKS5 listeners bind loopback only; nothing on your LAN can use
+  your tunnels.
+- The whole tool is one auditable POSIX shell script. Read it before you
+  run it — it's short.
+- Nothing runs as root. Nothing touches your system network config, so
+  Tailscale/corp VPNs keep working untouched.
 
 ## Caveats
 
-- **Discord voice/video won't work.** Voice is WebRTC over UDP, which can't ride
-  a SOCKS5 proxy. The launcher pins
-  `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, so Brave will
-  *never* fall back to direct UDP (no real-IP leak) — the tradeoff is voice
-  simply won't connect. Text, channels, images, media all work. Use the phone
-  for voice.
-- **If the network ever blocks WireGuard UDP itself**, wireproxy won't connect
-  (the log will show endless handshake retries). Options then: Mullvad's
-  udp2tcp/Shadowsocks obfuscation (app-only) or a different tool.
-- **5-device limit:** each WireGuard key generated on the account page counts as
-  a device. Revoke unused ones there.
+- **Voice/video calls in the VPN browser won't connect.** WebRTC media is
+  UDP, which can't ride a SOCKS5 proxy — and the WebRTC flag deliberately
+  *fails closed* rather than falling back to your real IP. Text, streaming
+  video, everything TCP works fine.
+- **If your network blocks WireGuard UDP itself**, the tunnel won't come
+  up (`add` will tell you). You'd need your provider's obfuscation
+  transport, which is out of scope here.
+- Providers cap WireGuard keys (Mullvad: 5 devices). Each downloaded conf
+  is one device; revoke unused ones on their dashboard.
 
-## Security notes
+## FAQ
 
-- `mullvad.conf` contains the WireGuard **private key**. It stays on disk with
-  600 perms; it was never pasted into any chat/transcript, and this repo's
-  `.gitignore` blocks `mullvad*.conf` and `se-configs/` as a safety net.
-- The key is low-stakes and revocable: it can only consume a Mullvad device slot
-  and route traffic — no account/billing access. Rotate by revoking the device
-  at mullvad.net/account and dropping a fresh config at
-  `~/.config/wireproxy/mullvad.conf`.
-- The SOCKS5 listener binds loopback only; nothing on the LAN can use the tunnel.
+**Firefox?** Out of scope for now — Firefox configures proxies through
+prefs, not flags, which needs a different (and less tamper-proof)
+mechanism. See [CONTRIBUTING](CONTRIBUTING.md).
+
+**Linux?** Planned — same design with systemd user units instead of
+launchd. Also in [CONTRIBUTING](CONTRIBUTING.md).
+
+**Is my normal browser affected?** No. The VPN instance uses its own
+`--user-data-dir`; your regular browser, its cookies, and its traffic are
+untouched.
+
+**How do I verify there are no leaks?** In the VPN browser, visit
+[browserleaks.com/ip](https://browserleaks.com/ip) — IP, DNS, and WebRTC
+should all show the VPN exit, never your ISP.
+
+**Why not my VPN app's split tunneling?** On macOS it usually doesn't
+exist, or excludes apps rather than including exactly one, and it can't
+give the browser an isolated cookie jar at the same time.
+
+## Credit
+
+perbrowser is a manager, not a fork: the actual WireGuard-in-userspace
+magic is [wireproxy](https://github.com/windtf/wireproxy). This tool just
+wires it to launchd and Chromium correctly, N times.
+
+## License
+
+[MIT](LICENSE)

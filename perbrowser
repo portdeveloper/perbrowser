@@ -10,7 +10,10 @@
 #   perbrowser update-config <name> <new.conf>
 #   perbrowser doctor [name]
 #   perbrowser rm <name> [--keep-profile]
+#   perbrowser version
 set -eu
+
+VERSION="0.1.0"
 
 WIREPROXY_VERSION="v1.1.2"
 WIREPROXY_SHA256_ARM64="30c6cd19221f1fc37c6c0ccf4efedb8c727d358846463c8f68b8b9931eefe35a"
@@ -26,7 +29,7 @@ die() { printf 'perbrowser: %s\n' "$*" >&2; exit 1; }
 info() { printf '==> %s\n' "$*"; }
 
 usage() {
-    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -513,6 +516,7 @@ case "$cmd" in
     update-config) cmd_update_config "$@" ;;
     doctor)        cmd_doctor "$@" ;;
     rm)            cmd_rm "$@" ;;
+    version|--version) printf 'perbrowser %s\n' "$VERSION" ;;
     help|-h|--help) usage 0 ;;
-    *) die "unknown command '$cmd' (add|list|update-config|doctor|rm)" ;;
+    *) die "unknown command '$cmd' (add|list|update-config|doctor|rm|version)" ;;
 esac
