@@ -7,6 +7,8 @@
 # Usage:
 #   perbrowser add <name> <wg.conf> [--browser brave|chrome|edge|chromium]
 #   perbrowser list
+#   perbrowser update-config <name> <new.conf>
+#   perbrowser doctor [name]
 #   perbrowser rm <name> [--keep-profile]
 set -eu
 
@@ -24,7 +26,7 @@ die() { printf 'perbrowser: %s\n' "$*" >&2; exit 1; }
 info() { printf '==> %s\n' "$*"; }
 
 usage() {
-    sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -59,6 +61,23 @@ state_get() { # state_get <name> <key>
     sed -n "s/^$2=//p" "$ROOT/$1/state"
 }
 
+require_instance() {
+    validate_name "$1"
+    [ -f "$ROOT/$1/state" ] || die "no such instance: $1"
+}
+
+# The source conf contains a private key; refuse garbage, warn on loose perms.
+validate_conf() {
+    [ -f "$1" ] || die "no such file: $1"
+    grep -q '^[[:space:]]*PrivateKey[[:space:]]*=' "$1" || die "$1 has no PrivateKey — not a WireGuard config?"
+    grep -q '^[[:space:]]*Endpoint[[:space:]]*=' "$1" || die "$1 has no Endpoint — not a WireGuard config?"
+    perms=$(stat -f '%Lp' "$1")
+    case "$perms" in
+        *00) ;; # only the owner has access
+        *) printf 'warning: %s is accessible by others (mode %s) — it contains a private key\n' "$1" "$perms" >&2 ;;
+    esac
+}
+
 port_in_use() { # true if something listens on the port or an instance claims it
     lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1 && return 0
     for s in "$ROOT"/*/state; do
@@ -66,6 +85,10 @@ port_in_use() { # true if something listens on the port or an instance claims it
         [ "$(sed -n 's/^port=//p' "$s")" = "$1" ] && return 0
     done
     return 1
+}
+
+port_listening() {
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1
 }
 
 next_free_port() {
@@ -99,7 +122,8 @@ install_wireproxy() {
     trap - EXIT
 }
 
-# Prints "IP COUNTRY" via the instance's SOCKS5 port, or fails.
+# Prints "IP COUNTRY" via the instance's SOCKS5 port, or fails. Uses socks5h,
+# so the hostname resolves through the tunnel — this checks DNS and traffic.
 exit_ip() { # exit_ip <port> [timeout]
     out=$(curl -s --max-time "${2:-10}" --proxy "socks5h://127.0.0.1:$1" \
         https://ipinfo.io/json) || return 1
@@ -109,7 +133,7 @@ exit_ip() { # exit_ip <port> [timeout]
     printf '%s %s' "$ip" "${country:-?}"
 }
 
-agent_state() { # loaded+running | loaded | not loaded
+agent_state() { # running | loaded | not loaded
     if out=$(launchctl print "gui/$(id -u)/$(label_for "$1")" 2>/dev/null); then
         if printf '%s' "$out" | grep -q 'state = running'; then
             printf 'running'
@@ -121,61 +145,18 @@ agent_state() { # loaded+running | loaded | not loaded
     fi
 }
 
-# ---------- add ----------
+# bootout + bootstrap: the reliable restart path (kickstart -k can fail with
+# "Operation not permitted" on a loaded agent). bootout alone leaves the
+# agent unloaded — always pair them.
+restart_agent() {
+    label=$(label_for "$1")
+    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$AGENTS/$label.plist"
+}
 
-cmd_add() {
-    name=""; conf=""; browser="brave"
-    while [ $# -gt 0 ]; do
-        case "$1" in
-            --browser) [ $# -ge 2 ] || die "--browser needs a value"; browser=$2; shift 2 ;;
-            -*) die "unknown option '$1'" ;;
-            *) if [ -z "$name" ]; then name=$1
-               elif [ -z "$conf" ]; then conf=$1
-               else die "unexpected argument '$1'"; fi; shift ;;
-        esac
-    done
-    [ -n "$name" ] && [ -n "$conf" ] || usage 1
-    validate_name "$name"
-    browser_app=$(browser_app_for "$browser")
-    [ -d "$ROOT/$name" ] && die "instance '$name' already exists (perbrowser rm $name first)"
-    [ -f "$conf" ] || die "no such file: $conf"
-
-    # 1. Validate the WireGuard conf.
-    grep -q '^[[:space:]]*PrivateKey[[:space:]]*=' "$conf" || die "$conf has no PrivateKey — not a WireGuard config?"
-    grep -q '^[[:space:]]*Endpoint[[:space:]]*=' "$conf" || die "$conf has no Endpoint — not a WireGuard config?"
-    perms=$(stat -f '%Lp' "$conf")
-    case "$perms" in
-        *00) ;; # only the owner has access
-        *) printf 'warning: %s is accessible by others (mode %s) — it contains a private key\n' "$conf" "$perms" >&2 ;;
-    esac
-
-    # 2. Allocate a port.
-    port=$(next_free_port)
-    info "Instance '$name': $browser on SOCKS5 port $port"
-
-    # 3. wireproxy binary (pinned, checksummed).
-    install_wireproxy
-
-    # 4. Instance dir: wg.conf (600), wireproxy.conf, state.
-    dir="$ROOT/$name"
-    mkdir -p "$dir"
-    chmod 700 "$ROOT" "$dir"
-    cp "$conf" "$dir/wg.conf"
-    chmod 600 "$dir/wg.conf"
-    cat > "$dir/wireproxy.conf" <<EOF
-WGConfig = $dir/wg.conf
-
-[Socks5]
-BindAddress = 127.0.0.1:$port
-EOF
-    cat > "$dir/state" <<EOF
-port=$port
-browser=$browser
-created=$(date +%Y-%m-%dT%H:%M:%S)
-EOF
-
-    # 5. launchd agent (KeepAlive, logs in the instance dir).
-    label=$(label_for "$name")
+write_plist() { # write_plist <name>
+    label=$(label_for "$1")
+    dir="$ROOT/$1"
     mkdir -p "$AGENTS"
     cat > "$AGENTS/$label.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -203,11 +184,12 @@ EOF
 </dict>
 </plist>
 EOF
-    info "Loading launchd agent $label"
-    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-    launchctl bootstrap "gui/$(id -u)" "$AGENTS/$label.plist"
+}
 
-    # 6. Launcher app in ~/Applications.
+write_app() { # write_app <name> <port> <browser>
+    name=$1; port=$2
+    dir="$ROOT/$name"
+    browser_app=$(browser_app_for "$3")
     app_name=$(app_name_for "$name")
     app="$APPS/$app_name.app"
     rm -rf "$app"
@@ -246,33 +228,87 @@ exec open -na "$browser_app" --args \\
   --force-webrtc-ip-handling-policy=disable_non_proxied_udp
 EOF
     chmod +x "$app/Contents/MacOS/launcher"
+}
 
-    # 7. Verify real traffic through the tunnel.
-    info "Verifying tunnel (up to 30s)"
-    tries=0; result=""
+# Poll real traffic through the tunnel for up to ~30s; prints "IP COUNTRY".
+verify_tunnel() { # verify_tunnel <name> <port>
+    tries=0
     while [ $tries -lt 6 ]; do
         sleep 3
-        if result=$(exit_ip "$port" 8); then break; fi
+        if result=$(exit_ip "$2" 8); then
+            printf '%s' "$result"
+            return 0
+        fi
         tries=$((tries + 1))
     done
-    if [ -z "$result" ]; then
-        printf 'perbrowser: tunnel is NOT passing traffic on port %s.\n' "$port" >&2
-        printf 'Check %s/wireproxy.log — the key may be rotated or the endpoint unreachable.\n' "$dir" >&2
-        exit 1
-    fi
-    info "Tunnel up: exit $result"
-    info "Done. Launch '$app_name' from Spotlight."
+    printf 'perbrowser: tunnel is NOT passing traffic on port %s.\n' "$2" >&2
+    printf 'Check %s/wireproxy.log — the key may be rotated or the endpoint unreachable.\n' "$ROOT/$1" >&2
+    return 1
+}
 
-    # The source conf contains a private key; offer to remove it.
+offer_delete_source() { # the conf contains a private key
     if [ -t 0 ]; then
-        printf 'Delete the source config %s (contains a private key)? [y/N] ' "$conf"
+        printf 'Delete the source config %s (contains a private key)? [y/N] ' "$1"
         read -r ans
         case "$ans" in
-            y|Y) rm -P "$conf" 2>/dev/null || rm -f "$conf"; info "Deleted $conf" ;;
+            y|Y) rm -P "$1" 2>/dev/null || rm -f "$1"; info "Deleted $1" ;;
         esac
     else
-        printf 'Note: %s still contains a private key — consider deleting it.\n' "$conf"
+        printf 'Note: %s still contains a private key — consider deleting it.\n' "$1"
     fi
+}
+
+# ---------- add ----------
+
+cmd_add() {
+    name=""; conf=""; browser="brave"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --browser) [ $# -ge 2 ] || die "--browser needs a value"; browser=$2; shift 2 ;;
+            -*) die "unknown option '$1'" ;;
+            *) if [ -z "$name" ]; then name=$1
+               elif [ -z "$conf" ]; then conf=$1
+               else die "unexpected argument '$1'"; fi; shift ;;
+        esac
+    done
+    if [ -z "$name" ] || [ -z "$conf" ]; then usage 1; fi
+    validate_name "$name"
+    browser_app_for "$browser" >/dev/null # fail early on bad browser
+    [ -d "$ROOT/$name" ] && die "instance '$name' already exists (perbrowser rm $name first)"
+    validate_conf "$conf"
+
+    port=$(next_free_port)
+    info "Instance '$name': $browser on SOCKS5 port $port"
+    install_wireproxy
+
+    dir="$ROOT/$name"
+    mkdir -p "$dir"
+    chmod 700 "$ROOT" "$dir"
+    cp "$conf" "$dir/wg.conf"
+    chmod 600 "$dir/wg.conf"
+    cat > "$dir/wireproxy.conf" <<EOF
+WGConfig = $dir/wg.conf
+
+[Socks5]
+BindAddress = 127.0.0.1:$port
+EOF
+    cat > "$dir/state" <<EOF
+port=$port
+browser=$browser
+created=$(date +%Y-%m-%dT%H:%M:%S)
+EOF
+
+    write_plist "$name"
+    info "Loading launchd agent $(label_for "$name")"
+    restart_agent "$name"
+
+    write_app "$name" "$port" "$browser"
+
+    info "Verifying tunnel (up to 30s)"
+    result=$(verify_tunnel "$name" "$port") || exit 1
+    info "Tunnel up: exit $result"
+    info "Done. Launch '$(app_name_for "$name")' from Spotlight."
+    offer_delete_source "$conf"
 }
 
 # ---------- list ----------
@@ -296,6 +332,140 @@ cmd_list() {
         printf "$fmt" "$name" "$browser" "$port" "$agent" "$tunnel"
     done
     [ $found -eq 1 ] || printf 'No instances. Try: perbrowser add <name> <wg.conf>\n'
+}
+
+# ---------- update-config ----------
+
+cmd_update_config() {
+    [ $# -eq 2 ] || usage 1
+    name=$1; conf=$2
+    require_instance "$name"
+    validate_conf "$conf"
+    dir="$ROOT/$name"
+    port=$(state_get "$name" port)
+
+    info "Swapping config for '$name'"
+    cp "$conf" "$dir/wg.conf"
+    chmod 600 "$dir/wg.conf"
+    info "Restarting agent $(label_for "$name")"
+    restart_agent "$name"
+    info "Verifying tunnel (up to 30s)"
+    result=$(verify_tunnel "$name" "$port") || exit 1
+    info "Tunnel up: exit $result"
+    offer_delete_source "$conf"
+}
+
+# ---------- doctor ----------
+
+DOCTOR_FAILED=0
+
+report() { # report ok|fixed|FAIL <message>
+    printf '  %-6s %s\n' "$1" "$2"
+    [ "$1" = "FAIL" ] && DOCTOR_FAILED=1
+    return 0
+}
+
+doctor_instance() {
+    name=$1
+    dir="$ROOT/$name"
+    port=$(state_get "$name" port)
+    browser=$(state_get "$name" browser)
+    label=$(label_for "$name")
+    printf '%s:\n' "$name"
+
+    if [ -z "$port" ] || [ -z "$browser" ]; then
+        report FAIL "state file is missing port/browser — rm and re-add"
+        return 0
+    fi
+    report ok "state (port $port, $browser)"
+
+    # File permissions: safe to fix in place.
+    fixed_perms=0
+    for d in "$ROOT" "$dir"; do
+        [ "$(stat -f '%Lp' "$d")" = "700" ] || { chmod 700 "$d"; fixed_perms=1; }
+    done
+    [ "$(stat -f '%Lp' "$dir/wg.conf")" = "600" ] || { chmod 600 "$dir/wg.conf"; fixed_perms=1; }
+    if [ $fixed_perms -eq 1 ]; then
+        report fixed "permissions tightened (dir 700, wg.conf 600)"
+    else
+        report ok "permissions (dir 700, wg.conf 600)"
+    fi
+
+    # launchd plist: regenerating our own file is safe.
+    if [ ! -f "$AGENTS/$label.plist" ]; then
+        write_plist "$name"
+        report fixed "launchd plist was missing — regenerated"
+    else
+        report ok "launchd plist present"
+    fi
+
+    # Agent state: bootstrap/restart is safe and reversible.
+    case "$(agent_state "$name")" in
+        running) report ok "launchd agent running" ;;
+        loaded)
+            restart_agent "$name"
+            report fixed "agent loaded but not running — restarted" ;;
+        "not loaded")
+            restart_agent "$name"
+            report fixed "agent was not loaded — bootstrapped" ;;
+    esac
+
+    # Port listening.
+    listening=0
+    for _ in 1 2 3; do
+        if port_listening "$port"; then listening=1; break; fi
+        sleep 1
+    done
+    if [ $listening -eq 1 ]; then
+        report ok "port $port listening"
+    else
+        report FAIL "nothing listening on port $port — check $dir/wireproxy.log"
+    fi
+
+    # Real traffic through the tunnel. socks5h resolves DNS through the
+    # tunnel too, so this is the traffic AND DNS check. A rotated/deleted
+    # key still logs handshakes; only real traffic proves health.
+    if result=$(exit_ip "$port" 10); then
+        report ok "tunnel traffic + DNS (exit $result)"
+    else
+        # One safe retry: restart the agent, give it a moment.
+        restart_agent "$name" 2>/dev/null || true
+        sleep 5
+        if result=$(exit_ip "$port" 10); then
+            report fixed "tunnel was dead — agent restart recovered it (exit $result)"
+        else
+            report FAIL "no traffic through the tunnel (handshake logs can look fine — the key may be rotated)"
+            printf '         to fix: perbrowser update-config %s <new.conf>\n' "$name"
+        fi
+    fi
+
+    # Launcher app with the three leak-prevention flags: regenerate if off.
+    launcher="$APPS/$(app_name_for "$name").app/Contents/MacOS/launcher"
+    if [ -f "$launcher" ] \
+        && grep -q -- "--proxy-server=\"socks5://127.0.0.1:$port\"" "$launcher" \
+        && grep -q -- '--host-resolver-rules' "$launcher" \
+        && grep -q -- '--force-webrtc-ip-handling-policy=disable_non_proxied_udp' "$launcher"; then
+        report ok "launcher app flags (proxy, DNS, WebRTC)"
+    else
+        write_app "$name" "$port" "$browser"
+        report fixed "launcher app missing or flags wrong — regenerated"
+    fi
+}
+
+cmd_doctor() {
+    if [ $# -ge 1 ]; then
+        require_instance "$1"
+        doctor_instance "$1"
+    else
+        found=0
+        for dir in "$ROOT"/*/; do
+            [ -f "$dir/state" ] || continue
+            found=1
+            doctor_instance "$(basename "$dir")"
+        done
+        [ $found -eq 1 ] || printf 'No instances. Try: perbrowser add <name> <wg.conf>\n'
+    fi
+    [ $DOCTOR_FAILED -eq 0 ] || exit 1
 }
 
 # ---------- rm ----------
@@ -338,9 +508,11 @@ cmd="${1:-}"
 [ -n "$cmd" ] || usage 1
 shift
 case "$cmd" in
-    add)  cmd_add "$@" ;;
-    list) cmd_list "$@" ;;
-    rm)   cmd_rm "$@" ;;
+    add)           cmd_add "$@" ;;
+    list)          cmd_list "$@" ;;
+    update-config) cmd_update_config "$@" ;;
+    doctor)        cmd_doctor "$@" ;;
+    rm)            cmd_rm "$@" ;;
     help|-h|--help) usage 0 ;;
-    *) die "unknown command '$cmd' (add|list|rm)" ;;
+    *) die "unknown command '$cmd' (add|list|update-config|doctor|rm)" ;;
 esac
