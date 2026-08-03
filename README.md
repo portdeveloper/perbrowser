@@ -147,6 +147,15 @@ mechanism. See [CONTRIBUTING](CONTRIBUTING.md).
 **Linux?** Planned — same design with systemd user units instead of
 launchd. Also in [CONTRIBUTING](CONTRIBUTING.md).
 
+**Can I route other apps through a tunnel?** Unofficially, yes: each
+instance is an ordinary SOCKS5 proxy on `127.0.0.1:<port>`, and anything
+that speaks SOCKS5 can use it — `curl --proxy socks5h://127.0.0.1:1080 …`,
+Telegram's proxy setting, and so on. But perbrowser's leak guarantees
+(DNS through the tunnel, WebRTC failing closed, isolated state) come from
+the browser flags — an app you point at the port yourself may still
+resolve DNS outside the tunnel. That's why this is *per browser*, not
+per app.
+
 **Is my normal browser affected?** No. The VPN instance uses its own
 `--user-data-dir`; your regular browser, its cookies, and its traffic are
 untouched.
