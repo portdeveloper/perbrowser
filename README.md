@@ -9,7 +9,7 @@ other VPNs) stays untouched. No root, no kernel extensions.
 ```sh
 brew install portdeveloper/tap/perbrowser
 perbrowser add sweden ~/Downloads/se-sto-wg-001.conf --browser brave
-# → launch "Sweden (VPN)" from Spotlight. That's it.
+# → launch "perbrowser - Brave through Sweden" from Spotlight. That's it.
 ```
 
 Works with any WireGuard `.conf` — Mullvad, Proton, IVPN, self-hosted.
@@ -40,7 +40,8 @@ normal apps ─────────────────► default route
 sweden ── wireproxy (launchd) ── SOCKS5 127.0.0.1:1080 ── WireGuard/UDP ─► 🇸🇪
 us     ── wireproxy (launchd) ── SOCKS5 127.0.0.1:1081 ── WireGuard/UDP ─► 🇺🇸
 
-"Sweden (VPN)".app  →  brave --user-data-dir=…/sweden/profile
+"perbrowser - Brave through Sweden".app
+                    →  brave --user-data-dir=…/sweden/profile
                              --proxy-server=socks5://127.0.0.1:1080
                              --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"
                              --force-webrtc-ip-handling-policy=disable_non_proxied_udp

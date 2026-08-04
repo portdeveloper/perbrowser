@@ -120,7 +120,7 @@ add_instance() { # add_instance [name] [browser]
     grep -q 'bootstrap' "$HOME/launchctl.log"
 
     # Launcher app with the three leak-prevention flags.
-    launcher="$HOME/Applications/Work (VPN).app/Contents/MacOS/launcher"
+    launcher="$HOME/Applications/perbrowser - Chrome through Work.app/Contents/MacOS/launcher"
     [ -x "$launcher" ]
     grep -q 'Google Chrome' "$launcher"
     grep -q -- '--proxy-server="socks5://127.0.0.1:1080"' "$launcher"
@@ -220,7 +220,7 @@ add_instance() { # add_instance [name] [browser]
 @test "doctor regenerates a launcher with missing flags" {
     add_instance work
     touch "$HOME/.agent_running" "$HOME/.port_listening"
-    launcher="$HOME/Applications/Work (VPN).app/Contents/MacOS/launcher"
+    launcher="$HOME/Applications/perbrowser - Brave through Work.app/Contents/MacOS/launcher"
     printf '#!/bin/sh\nexec open -na "Brave Browser"\n' > "$launcher"
 
     run "$PB" doctor work
@@ -244,8 +244,16 @@ add_instance() { # add_instance [name] [browser]
     [ "$status" -eq 0 ]
     [ ! -e "$HOME/.config/perbrowser/work" ]
     [ ! -e "$HOME/Library/LaunchAgents/com.perbrowser.work.plist" ]
-    [ ! -e "$HOME/Applications/Work (VPN).app" ]
+    [ ! -e "$HOME/Applications/perbrowser - Brave through Work.app" ]
     grep -q 'bootout' "$HOME/launchctl.log"
+}
+
+@test "rm cleans up a pre-0.2 'Name (VPN)' launcher" {
+    add_instance work
+    mkdir -p "$HOME/Applications/Work (VPN).app/Contents/MacOS"
+    run "$PB" rm work
+    [ "$status" -eq 0 ]
+    [ ! -e "$HOME/Applications/Work (VPN).app" ]
 }
 
 @test "rm --keep-profile preserves the profile directory" {

@@ -13,7 +13,7 @@
 #   perbrowser version
 set -eu
 
-VERSION="0.1.0"
+VERSION="0.1.1"
 
 WIREPROXY_VERSION="v1.1.2"
 WIREPROXY_SHA256_ARM64="30c6cd19221f1fc37c6c0ccf4efedb8c727d358846463c8f68b8b9931eefe35a"
@@ -43,11 +43,20 @@ validate_name() {
 
 label_for() { printf 'com.perbrowser.%s' "$1"; }
 
-# "work" -> "Work (VPN)"
-app_name_for() {
+capitalize() {
     first=$(printf '%s' "$1" | cut -c1 | tr '[:lower:]' '[:upper:]')
     rest=$(printf '%s' "$1" | cut -c2-)
-    printf '%s%s (VPN)' "$first" "$rest"
+    printf '%s%s' "$first" "$rest"
+}
+
+# "work" "brave" -> "perbrowser - Brave through Work"
+app_name_for() {
+    printf 'perbrowser - %s through %s' "$(capitalize "$2")" "$(capitalize "$1")"
+}
+
+# pre-0.2 launcher name ("Work (VPN)"); only used to clean up old installs
+legacy_app_name_for() {
+    printf '%s (VPN)' "$(capitalize "$1")"
 }
 
 browser_app_for() {
@@ -193,9 +202,9 @@ write_app() { # write_app <name> <port> <browser>
     name=$1; port=$2
     dir="$ROOT/$name"
     browser_app=$(browser_app_for "$3")
-    app_name=$(app_name_for "$name")
+    app_name=$(app_name_for "$name" "$3")
     app="$APPS/$app_name.app"
-    rm -rf "$app"
+    rm -rf "$app" "$APPS/$(legacy_app_name_for "$name").app"
     mkdir -p "$app/Contents/MacOS"
     cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -310,7 +319,7 @@ EOF
     info "Verifying tunnel (up to 30s)"
     result=$(verify_tunnel "$name" "$port") || exit 1
     info "Tunnel up: exit $result"
-    info "Done. Launch '$(app_name_for "$name")' from Spotlight."
+    info "Done. Launch '$(app_name_for "$name" "$browser")' from Spotlight."
     offer_delete_source "$conf"
 }
 
@@ -443,7 +452,7 @@ doctor_instance() {
     fi
 
     # Launcher app with the three leak-prevention flags: regenerate if off.
-    launcher="$APPS/$(app_name_for "$name").app/Contents/MacOS/launcher"
+    launcher="$APPS/$(app_name_for "$name" "$browser").app/Contents/MacOS/launcher"
     if [ -f "$launcher" ] \
         && grep -q -- "--proxy-server=\"socks5://127.0.0.1:$port\"" "$launcher" \
         && grep -q -- '--host-resolver-rules' "$launcher" \
@@ -491,7 +500,10 @@ cmd_rm() {
     info "Removing instance '$name'"
     launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
     rm -f "$AGENTS/$label.plist"
-    rm -rf "$APPS/$(app_name_for "$name").app"
+    for b in brave chrome edge chromium; do
+        rm -rf "$APPS/$(app_name_for "$name" "$b").app"
+    done
+    rm -rf "$APPS/$(legacy_app_name_for "$name").app"
     if [ $keep_profile -eq 1 ]; then
         for f in "$dir"/*; do
             [ "$(basename "$f")" = "profile" ] && continue
