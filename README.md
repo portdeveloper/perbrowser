@@ -4,8 +4,6 @@
 cookies, DNS, and WebRTC included — while the rest of your Mac (and your
 other VPNs) stays untouched. No root, no kernel extensions.
 
-![Two browser windows side by side, each showing a different country on an IP-check site](assets/hero.png)
-
 ```sh
 brew install portdeveloper/tap/perbrowser
 perbrowser add sweden ~/Downloads/se-sto-wg-001.conf --browser brave
