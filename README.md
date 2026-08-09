@@ -1,16 +1,17 @@
 # perbrowser
 
-**One VPN per browser.** Give a single browser its own WireGuard exit,
-with its cookies, DNS and WebRTC all inside the tunnel. The rest of your
+**One VPN per browser.** Give a single browser its own WireGuard exit, with
+its own cookie jar, and DNS and WebRTC inside the tunnel. The rest of your
 Mac, and your other VPNs, stay untouched. No root, no kernel extensions.
 
 ```sh
 brew install portdeveloper/tap/perbrowser
 perbrowser add sweden ~/Downloads/se-sto-wg-001.conf --browser brave
-# → launch "perbrowser - Sweden (Brave)" from Spotlight. That's it.
+# → launch "perbrowser - Sweden (Brave)" from Spotlight
 ```
 
-Works with any WireGuard `.conf`: Mullvad, Proton, IVPN, self-hosted.
+Works with any WireGuard `.conf` that has a `PrivateKey` and an `Endpoint`:
+Mullvad, Proton, IVPN, self-hosted.
 This is not a Mullvad tool.
 
 ## Why
@@ -24,12 +25,12 @@ macOS has no good app-level split tunneling:
   need a proxy endpoint you still have to build yourself.
 - **VMs / separate user accounts** work, but are heavyweight and awkward.
 
-perbrowser takes the boring, robust path: a userspace WireGuard client
+perbrowser takes the boring path: a userspace WireGuard client
 ([wireproxy](https://github.com/windtf/wireproxy)) exposes the tunnel as a
-SOCKS5 proxy on loopback. There is no network interface and no route
-change, only an ordinary process that makes outbound UDP. A dedicated
-browser profile then points at it from birth, through command-line flags
-that a website can't undo.
+SOCKS5 proxy on loopback. The tunnel is an ordinary user process making
+outbound UDP, so your routing table and network interfaces stay untouched.
+A dedicated browser profile points at it from the first launch, through
+command-line flags that a website can't undo.
 
 ## How it works
 
@@ -46,11 +47,11 @@ us     ── wireproxy (launchd) ── SOCKS5 127.0.0.1:1081 ── WireGuard/
                              --force-webrtc-ip-handling-policy=disable_non_proxied_udp
 ```
 
-Each instance is fully independent: its own tunnel process (supervised by
-launchd, auto-restarts, starts at login), its own port, its own browser
-profile, its own Spotlight-launchable app in `~/Applications`.
+Each instance is fully independent: its own launchd-supervised tunnel
+process (restarts on failure and at login), its own port, its own browser
+profile, and its own Spotlight-launchable app in `~/Applications`.
 
-The three flags are the whole leak story:
+These three flags do the leak prevention:
 
 | Flag | What it prevents |
 |---|---|
@@ -86,6 +87,7 @@ perbrowser list
 perbrowser update-config <name> <new.conf>
 perbrowser doctor [name]
 perbrowser rm <name> [--keep-profile]
+perbrowser version
 ```
 
 **`add`** builds the whole stack (tunnel daemon, launchd agent, launcher
@@ -101,37 +103,37 @@ us           chrome     1081   running     170.62.100.18 US
 ```
 
 **`update-config`** is for key rotation (e.g. you deleted a device on your
-provider's dashboard): swap in the new `.conf`, restart, re-verify. One
-command, ~15 seconds.
+provider's dashboard): swap in the new `.conf`, restart, re-verify. The
+whole swap takes about 15 seconds.
 
 **`doctor`** checks each instance end to end: agent loaded, process
 running, port listening, file permissions, real traffic flowing, DNS
 through the tunnel, launcher flags intact. Safe fixes are applied
 automatically; destructive ones are printed for you to run. It exists
-because a rotated or deleted WireGuard key still *logs* handshakes. The
-only honest health check is real traffic through the proxy, so that's what
-perbrowser always tests.
+because a rotated or deleted WireGuard key still *logs* handshakes, so
+every check ends in real traffic through the proxy.
 
 ## Security posture
 
 - Your `.conf` (which contains a private key) is stored `chmod 600` in a
   `700` directory. `add` and `update-config` offer to delete the source
-  file from `~/Downloads` every time.
+  file after copying it; a non-interactive run prints a reminder instead.
 - wireproxy is version-pinned and SHA256-verified; it is never auto-updated
-  silently.
+  silently. A bumped pin only takes effect on a fresh install, so delete
+  `~/.local/bin/wireproxy` to force a re-download.
 - The SOCKS5 listeners bind loopback only; nothing on your LAN can use
   your tunnels.
-- The whole tool is one auditable POSIX shell script. Read it before you
-  run it. It's short.
-- Nothing runs as root. Nothing touches your system network config, so
-  Tailscale/corp VPNs keep working untouched.
+- The whole tool is one auditable POSIX shell script, short enough to read
+  before you run it.
+- It runs entirely as an unprivileged user process and never edits your
+  system network config, so Tailscale and corp VPNs keep working.
 
 ## Caveats
 
 - **Voice/video calls in the VPN browser won't connect.** WebRTC media is
-  UDP, which can't ride a SOCKS5 proxy. The WebRTC flag deliberately
-  *fails closed* rather than falling back to your real IP. Text, streaming
-  video, everything TCP works fine.
+  UDP, which this path does not carry. The WebRTC flag fails closed by
+  design; it never falls back to your real IP. Everything over TCP works
+  fine, including streaming video.
 - **If your network blocks WireGuard UDP itself**, the tunnel won't come
   up (`add` will tell you). You'd need your provider's obfuscation
   transport, which is out of scope here.
@@ -141,8 +143,7 @@ perbrowser always tests.
 ## FAQ
 
 **Firefox?** Out of scope for now. Firefox configures proxies through
-prefs, not flags, which needs a different (and less tamper-proof)
-mechanism. See [CONTRIBUTING](CONTRIBUTING.md).
+prefs, which needs a different and less tamper-proof mechanism. See [CONTRIBUTING](CONTRIBUTING.md).
 
 **Linux?** Planned, with the same design and systemd user units instead
 of launchd. Also in [CONTRIBUTING](CONTRIBUTING.md).
@@ -153,8 +154,8 @@ that speaks SOCKS5 can use it: `curl --proxy socks5h://127.0.0.1:1080 …`,
 Telegram's proxy setting, and so on. But perbrowser's leak guarantees
 (DNS through the tunnel, WebRTC failing closed, isolated state) come from
 the browser flags. An app you point at the port yourself may still
-resolve DNS outside the tunnel. That's why this is *per browser*, not
-per app.
+resolve DNS outside the tunnel. The guarantees are scoped to the browser,
+which is where the flags apply.
 
 **Is my normal browser affected?** No. The VPN instance uses its own
 `--user-data-dir`; your regular browser, its cookies, and its traffic are
@@ -165,14 +166,15 @@ untouched.
 should all show the VPN exit, never your ISP.
 
 **Why not my VPN app's split tunneling?** On macOS it usually doesn't
-exist, or excludes apps rather than including exactly one, and it can't
-give the browser an isolated cookie jar at the same time.
+exist, or it can only exclude apps from the tunnel. Either way it can't
+give the browser an isolated cookie jar.
 
 ## Credit
 
-perbrowser is a manager, not a fork: the actual WireGuard-in-userspace
-magic is [wireproxy](https://github.com/windtf/wireproxy). This tool just
-wires it to launchd and Chromium correctly, N times.
+perbrowser manages instances of
+[wireproxy](https://github.com/windtf/wireproxy), which does the actual
+WireGuard-in-userspace work. This tool wires it to launchd and Chromium
+correctly, N times.
 
 ## License
 
