@@ -1,8 +1,8 @@
-# WireGuard configs contain private keys — never commit them
+# WireGuard configs contain private keys. Never commit them.
 *.conf
 se-configs/
 *.zip
 .DS_Store
 
-# Local launch/release drafts — not part of the public repo
+# Local launch/release drafts. Not part of the public repo.
 launch/

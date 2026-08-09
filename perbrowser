@@ -1,5 +1,5 @@
 #!/bin/sh
-# perbrowser — one VPN per browser.
+# perbrowser: one VPN per browser.
 # Manages N isolated Chromium-family browser instances, each routed through
 # its own userspace WireGuard tunnel (wireproxy) exposing a local SOCKS5 port.
 # No root, no kernel extensions, no interference with other VPNs.
@@ -81,12 +81,12 @@ require_instance() {
 # The source conf contains a private key; refuse garbage, warn on loose perms.
 validate_conf() {
     [ -f "$1" ] || die "no such file: $1"
-    grep -q '^[[:space:]]*PrivateKey[[:space:]]*=' "$1" || die "$1 has no PrivateKey — not a WireGuard config?"
-    grep -q '^[[:space:]]*Endpoint[[:space:]]*=' "$1" || die "$1 has no Endpoint — not a WireGuard config?"
+    grep -q '^[[:space:]]*PrivateKey[[:space:]]*=' "$1" || die "$1 has no PrivateKey. Is it a WireGuard config?"
+    grep -q '^[[:space:]]*Endpoint[[:space:]]*=' "$1" || die "$1 has no Endpoint. Is it a WireGuard config?"
     perms=$(stat -f '%Lp' "$1")
     case "$perms" in
         *00) ;; # only the owner has access
-        *) printf 'warning: %s is accessible by others (mode %s) — it contains a private key\n' "$1" "$perms" >&2 ;;
+        *) printf 'warning: %s is accessible by others (mode %s). It contains a private key.\n' "$1" "$perms" >&2 ;;
     esac
 }
 
@@ -125,7 +125,7 @@ install_wireproxy() {
     curl -fsSL -o "$tmp/wireproxy.tar.gz" \
         "https://github.com/windtf/wireproxy/releases/download/$WIREPROXY_VERSION/wireproxy_${arch}.tar.gz"
     printf '%s  %s\n' "$sha" "$tmp/wireproxy.tar.gz" | shasum -a 256 -c - >/dev/null \
-        || die "wireproxy checksum mismatch — refusing to install"
+        || die "wireproxy checksum mismatch. Refusing to install."
     tar xzf "$tmp/wireproxy.tar.gz" -C "$tmp" wireproxy
     mkdir -p "$BIN_DIR"
     mv "$tmp/wireproxy" "$BIN_DIR/wireproxy"
@@ -135,7 +135,7 @@ install_wireproxy() {
 }
 
 # Prints "IP COUNTRY" via the instance's SOCKS5 port, or fails. Uses socks5h,
-# so the hostname resolves through the tunnel — this checks DNS and traffic.
+# so the hostname resolves through the tunnel. This checks DNS and traffic.
 exit_ip() { # exit_ip <port> [timeout]
     out=$(curl -s --max-time "${2:-10}" --proxy "socks5h://127.0.0.1:$1" \
         https://ipinfo.io/json) || return 1
@@ -159,7 +159,7 @@ agent_state() { # running | loaded | not loaded
 
 # bootout + bootstrap: the reliable restart path (kickstart -k can fail with
 # "Operation not permitted" on a loaded agent). bootout alone leaves the
-# agent unloaded — always pair them.
+# agent unloaded. Always pair them.
 restart_agent() {
     label=$(label_for "$1")
     launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
@@ -254,7 +254,7 @@ verify_tunnel() { # verify_tunnel <name> <port>
         tries=$((tries + 1))
     done
     printf 'perbrowser: tunnel is NOT passing traffic on port %s.\n' "$2" >&2
-    printf 'Check %s/wireproxy.log — the key may be rotated or the endpoint unreachable.\n' "$ROOT/$1" >&2
+    printf 'Check %s/wireproxy.log. The key may be rotated, or the endpoint may be unreachable.\n' "$ROOT/$1" >&2
     return 1
 }
 
@@ -266,7 +266,7 @@ offer_delete_source() { # the conf contains a private key
             y|Y) rm -P "$1" 2>/dev/null || rm -f "$1"; info "Deleted $1" ;;
         esac
     else
-        printf 'Note: %s still contains a private key — consider deleting it.\n' "$1"
+        printf 'Note: %s still contains a private key. Delete it if you no longer need it.\n' "$1"
     fi
 }
 
@@ -386,7 +386,7 @@ doctor_instance() {
     printf '%s:\n' "$name"
 
     if [ -z "$port" ] || [ -z "$browser" ]; then
-        report FAIL "state file is missing port/browser — rm and re-add"
+        report FAIL "state file is missing port/browser. Run rm, then add again"
         return 0
     fi
     report ok "state (port $port, $browser)"
@@ -406,7 +406,7 @@ doctor_instance() {
     # launchd plist: regenerating our own file is safe.
     if [ ! -f "$AGENTS/$label.plist" ]; then
         write_plist "$name"
-        report fixed "launchd plist was missing — regenerated"
+        report fixed "launchd plist was missing. Regenerated"
     else
         report ok "launchd plist present"
     fi
@@ -416,10 +416,10 @@ doctor_instance() {
         running) report ok "launchd agent running" ;;
         loaded)
             restart_agent "$name"
-            report fixed "agent loaded but not running — restarted" ;;
+            report fixed "agent loaded but not running. Restarted" ;;
         "not loaded")
             restart_agent "$name"
-            report fixed "agent was not loaded — bootstrapped" ;;
+            report fixed "agent was not loaded. Bootstrapped" ;;
     esac
 
     # Port listening.
@@ -431,7 +431,7 @@ doctor_instance() {
     if [ $listening -eq 1 ]; then
         report ok "port $port listening"
     else
-        report FAIL "nothing listening on port $port — check $dir/wireproxy.log"
+        report FAIL "nothing listening on port $port. Check $dir/wireproxy.log"
     fi
 
     # Real traffic through the tunnel. socks5h resolves DNS through the
@@ -444,9 +444,9 @@ doctor_instance() {
         restart_agent "$name" 2>/dev/null || true
         sleep 5
         if result=$(exit_ip "$port" 10); then
-            report fixed "tunnel was dead — agent restart recovered it (exit $result)"
+            report fixed "tunnel was dead. Agent restart recovered it (exit $result)"
         else
-            report FAIL "no traffic through the tunnel (handshake logs can look fine — the key may be rotated)"
+            report FAIL "no traffic through the tunnel (handshake logs can look fine when the key is rotated)"
             printf '         to fix: perbrowser update-config %s <new.conf>\n' "$name"
         fi
     fi
@@ -460,7 +460,7 @@ doctor_instance() {
         report ok "launcher app flags (proxy, DNS, WebRTC)"
     else
         write_app "$name" "$port" "$browser"
-        report fixed "launcher app missing or flags wrong — regenerated"
+        report fixed "launcher app missing or flags wrong. Regenerated"
     fi
 }
 

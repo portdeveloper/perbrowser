@@ -1,8 +1,8 @@
 # perbrowser
 
-**One VPN per browser.** Give a single browser its own WireGuard exit —
-cookies, DNS, and WebRTC included — while the rest of your Mac (and your
-other VPNs) stays untouched. No root, no kernel extensions.
+**One VPN per browser.** Give a single browser its own WireGuard exit,
+with its cookies, DNS and WebRTC all inside the tunnel. The rest of your
+Mac, and your other VPNs, stay untouched. No root, no kernel extensions.
 
 ```sh
 brew install portdeveloper/tap/perbrowser
@@ -10,7 +10,7 @@ perbrowser add sweden ~/Downloads/se-sto-wg-001.conf --browser brave
 # → launch "perbrowser - Brave through Sweden" from Spotlight. That's it.
 ```
 
-Works with any WireGuard `.conf` — Mullvad, Proton, IVPN, self-hosted.
+Works with any WireGuard `.conf`: Mullvad, Proton, IVPN, self-hosted.
 This is not a Mullvad tool.
 
 ## Why
@@ -26,9 +26,10 @@ macOS has no good app-level split tunneling:
 
 perbrowser takes the boring, robust path: a userspace WireGuard client
 ([wireproxy](https://github.com/windtf/wireproxy)) exposes the tunnel as a
-SOCKS5 proxy on loopback — no network interface, no route changes, just an
-ordinary process making outbound UDP — and a dedicated browser profile is
-*born* pointing at it via command-line flags a website can't undo.
+SOCKS5 proxy on loopback. There is no network interface and no route
+change, only an ordinary process that makes outbound UDP. A dedicated
+browser profile then points at it from birth, through command-line flags
+that a website can't undo.
 
 ## How it works
 
@@ -54,7 +55,7 @@ The three flags are the whole leak story:
 | Flag | What it prevents |
 |---|---|
 | `--proxy-server=socks5://…` | traffic bypassing the tunnel |
-| `--host-resolver-rules="MAP * ~NOTFOUND , …"` | DNS resolving locally — names resolve *through* the tunnel |
+| `--host-resolver-rules="MAP * ~NOTFOUND , …"` | DNS resolving locally, so names resolve *through* the tunnel |
 | `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` | WebRTC voice/video exposing your real IP |
 
 ## Install
@@ -63,7 +64,7 @@ The three flags are the whole leak story:
 brew install portdeveloper/tap/perbrowser
 ```
 
-Or without Homebrew — it's a single POSIX shell script:
+Or without Homebrew, because it's a single POSIX shell script:
 
 ```sh
 git clone https://github.com/portdeveloper/perbrowser && cd perbrowser
@@ -87,8 +88,8 @@ perbrowser doctor [name]
 perbrowser rm <name> [--keep-profile]
 ```
 
-**`add`** builds the whole stack — tunnel daemon, launchd agent, launcher
-app — then proves it works by fetching your exit IP through the proxy. If
+**`add`** builds the whole stack (tunnel daemon, launchd agent, launcher
+app), then proves it works by fetching your exit IP through the proxy. If
 real traffic doesn't flow, it fails loudly.
 
 **`list`** shows every instance with a *live* tunnel check:
@@ -103,12 +104,12 @@ us           chrome     1081   running     170.62.100.18 US
 provider's dashboard): swap in the new `.conf`, restart, re-verify. One
 command, ~15 seconds.
 
-**`doctor`** checks each instance end to end — agent loaded, process
+**`doctor`** checks each instance end to end: agent loaded, process
 running, port listening, file permissions, real traffic flowing, DNS
 through the tunnel, launcher flags intact. Safe fixes are applied
 automatically; destructive ones are printed for you to run. It exists
-because a rotated/deleted WireGuard key still *logs* handshakes — the only
-honest health check is real traffic through the proxy, so that's what
+because a rotated or deleted WireGuard key still *logs* handshakes. The
+only honest health check is real traffic through the proxy, so that's what
 perbrowser always tests.
 
 ## Security posture
@@ -121,14 +122,14 @@ perbrowser always tests.
 - The SOCKS5 listeners bind loopback only; nothing on your LAN can use
   your tunnels.
 - The whole tool is one auditable POSIX shell script. Read it before you
-  run it — it's short.
+  run it. It's short.
 - Nothing runs as root. Nothing touches your system network config, so
   Tailscale/corp VPNs keep working untouched.
 
 ## Caveats
 
 - **Voice/video calls in the VPN browser won't connect.** WebRTC media is
-  UDP, which can't ride a SOCKS5 proxy — and the WebRTC flag deliberately
+  UDP, which can't ride a SOCKS5 proxy. The WebRTC flag deliberately
   *fails closed* rather than falling back to your real IP. Text, streaming
   video, everything TCP works fine.
 - **If your network blocks WireGuard UDP itself**, the tunnel won't come
@@ -139,19 +140,19 @@ perbrowser always tests.
 
 ## FAQ
 
-**Firefox?** Out of scope for now — Firefox configures proxies through
+**Firefox?** Out of scope for now. Firefox configures proxies through
 prefs, not flags, which needs a different (and less tamper-proof)
 mechanism. See [CONTRIBUTING](CONTRIBUTING.md).
 
-**Linux?** Planned — same design with systemd user units instead of
-launchd. Also in [CONTRIBUTING](CONTRIBUTING.md).
+**Linux?** Planned, with the same design and systemd user units instead
+of launchd. Also in [CONTRIBUTING](CONTRIBUTING.md).
 
 **Can I route other apps through a tunnel?** Unofficially, yes: each
 instance is an ordinary SOCKS5 proxy on `127.0.0.1:<port>`, and anything
-that speaks SOCKS5 can use it — `curl --proxy socks5h://127.0.0.1:1080 …`,
+that speaks SOCKS5 can use it: `curl --proxy socks5h://127.0.0.1:1080 …`,
 Telegram's proxy setting, and so on. But perbrowser's leak guarantees
 (DNS through the tunnel, WebRTC failing closed, isolated state) come from
-the browser flags — an app you point at the port yourself may still
+the browser flags. An app you point at the port yourself may still
 resolve DNS outside the tunnel. That's why this is *per browser*, not
 per app.
 
@@ -160,7 +161,7 @@ per app.
 untouched.
 
 **How do I verify there are no leaks?** In the VPN browser, visit
-[browserleaks.com/ip](https://browserleaks.com/ip) — IP, DNS, and WebRTC
+[browserleaks.com/ip](https://browserleaks.com/ip). IP, DNS and WebRTC
 should all show the VPN exit, never your ISP.
 
 **Why not my VPN app's split tunneling?** On macOS it usually doesn't

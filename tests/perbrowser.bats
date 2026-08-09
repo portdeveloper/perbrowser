@@ -210,7 +210,7 @@ add_instance() { # add_instance [name] [browser]
     run "$PB" doctor work
     [ "$status" -eq 0 ]
     [[ "$output" == *"permissions tightened"* ]]
-    [[ "$output" == *"plist was missing — regenerated"* ]]
+    [[ "$output" == *"plist was missing. Regenerated"* ]]
     [[ "$output" == *"bootstrapped"* ]]
     [ "$(stat -f '%Lp' "$HOME/.config/perbrowser/work/wg.conf")" = "600" ]
     [ -f "$HOME/Library/LaunchAgents/com.perbrowser.work.plist" ]
@@ -225,7 +225,7 @@ add_instance() { # add_instance [name] [browser]
 
     run "$PB" doctor work
     [ "$status" -eq 0 ]
-    [[ "$output" == *"launcher app missing or flags wrong — regenerated"* ]]
+    [[ "$output" == *"launcher app missing or flags wrong. Regenerated"* ]]
     grep -q -- '--force-webrtc-ip-handling-policy=disable_non_proxied_udp' "$launcher"
 }
 

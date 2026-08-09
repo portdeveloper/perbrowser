@@ -9,7 +9,7 @@ that keep it that way are very welcome.
 ```sh
 brew install shellcheck bats-core
 shellcheck perbrowser   # must be clean
-bats tests/             # must pass — runs offline against a fake $HOME
+bats tests/             # must pass. Runs offline against a fake $HOME
 ```
 
 The tests stub `launchctl`, `curl`, `lsof`, and `sleep`, so they never touch
@@ -23,7 +23,7 @@ your real agents or the network. If you add behavior, add a test.
 - Security-sensitive defaults are not negotiable: confs stay `600`,
   wireproxy stays pinned + checksum-verified, health checks test real
   traffic (not logs), leak-prevention flags stay on.
-- macOS behavior is verified on Apple Silicon; Intel is best-effort — say
+- macOS behavior is verified on Apple Silicon; Intel is best-effort. Say
   in your PR which you tested on.
 
 ## Help wanted
@@ -32,7 +32,7 @@ Roughly in order of demand:
 
 1. **Firefox support.** Different mechanism entirely: a dedicated profile
    with `user.js` prefs (`network.proxy.*`, `media.peerconnection.*`)
-   instead of command-line flags. Needs thought about tamper-resistance —
+   instead of command-line flags. Needs thought about tamper-resistance:
    prefs can be changed in-app, flags can't.
 2. **Linux support.** Same design, systemd user units instead of launchd,
    `.desktop` entries instead of `.app` bundles. The script is structured

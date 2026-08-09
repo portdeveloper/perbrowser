@@ -1,4 +1,4 @@
-# PRD: perbrowser — one VPN per browser
+# PRD: perbrowser, one VPN per browser
 
 **Status:** v1 (decisions locked 2026-07-28)
 **Author:** port (with Claude)
@@ -17,9 +17,9 @@ Tailscale) stays untouched, your options today are bad:
   profile state, and need a proxy endpoint you still have to build.
 - **VMs / separate user accounts** work but are heavyweight and awkward.
 
-The working answer — userspace WireGuard (wireproxy) exposing a local SOCKS5
+The working answer is userspace WireGuard (wireproxy) exposing a local SOCKS5
 port, plus a dedicated Chromium profile pinned to that proxy with WebRTC
-locked down — currently requires hand-assembling configs, launchd agents, and
+locked down. Today that requires hand-assembling configs, launchd agents, and
 launcher scripts. This repo did it once, hardcoded, for one browser and one
 Mullvad device. When the device was rotated, fixing it required manual
 surgery.
@@ -47,11 +47,11 @@ self-hosted). Not a Mullvad tool.
 
 ## 3. Users
 
-1. **Privacy-conscious developers** — want a "VPN browser" next to a normal
+1. **Privacy-conscious developers:** want a "VPN browser" next to a normal
    browser without tunneling their dev machine. (Primary; this is us.)
-2. **Multi-region account users** — one browser per region/identity, cookies
+2. **Multi-region account users:** one browser per region/identity, cookies
    and exit IP isolated together.
-3. **Geo-testing** — QA/growth people checking how a site behaves from
+3. **Geo-testing:** QA/growth people checking how a site behaves from
    different countries, side by side.
 
 ## 4. Goals / Non-goals
@@ -68,7 +68,7 @@ self-hosted). Not a Mullvad tool.
 
 ### Non-goals (v1)
 - Linux/Windows support (v2: systemd user units; Windows unplanned).
-- Firefox (different mechanism — prefs, not flags; documented as out of scope).
+- Firefox (different mechanism: prefs, not flags; documented as out of scope).
 - Fetching configs from provider APIs (user downloads the `.conf` themselves).
 - GUI, menubar app.
 - System-wide or per-app-other-than-browser tunneling.
@@ -94,10 +94,10 @@ self-hosted). Not a Mullvad tool.
 
 ### `perbrowser list`
 Table: name, browser, port, launchd state, tunnel check (exit IP + country,
-`DEAD` if the proxy times out — a dead key looks exactly like today's bug).
+`DEAD` if the proxy times out, because a dead key looks exactly like today's bug).
 
 ### `perbrowser update-config <name> <new.conf>`
-Swap the conf, chmod 600, restart the agent (`bootout` + `bootstrap` — more
+Swap the conf, chmod 600, restart the agent (`bootout` + `bootstrap`, more
 reliable than `kickstart` in practice), re-verify, offer to shred the source
 file (it contains a private key).
 
@@ -115,7 +115,7 @@ cookies/history.
 
 ### State
 `~/.config/perbrowser/<name>/state` (KEY=VALUE: port, browser, created).
-Directory 700, confs 600. No central registry file — the directory listing
+Directory 700, confs 600. No central registry file. The directory listing
 *is* the registry.
 
 ## 6. Architecture notes
@@ -134,22 +134,22 @@ Directory 700, confs 600. No central registry file — the directory listing
 - GitHub repo (MIT), rename `mullvad-wireproxy-setup` → `perbrowser`.
   GitHub redirects the old URL; history and provenance preserved. Name
   verified available on GitHub and Homebrew (2026-07-28).
-- Homebrew tap (`brew install <user>/tap/perbrowser`) — right channel for a
-  security-adjacent tool; no `curl | sh` in the README as the primary path.
+- Homebrew tap (`brew install <user>/tap/perbrowser`): the right channel for
+  a security-adjacent tool; no `curl | sh` in the README as the primary path.
 - README hero: screenshot of two browser windows side by side showing two
   different countries on an IP-check site, above a 3-line quickstart.
 - Migration: documented manual steps only (remove old agent, then
-  `perbrowser add discord <conf> --browser brave`). No migration code — the
+  `perbrowser add discord <conf> --browser brave`). No migration code, because the
   old setup has a single user and the repo is private until M3; drop the
   docs section once that user has migrated.
 
 ## 8. Milestones
 
-1. **M1 — Core CLI:** `add`, `list`, `rm` working end to end on macOS ARM;
+1. **M1, Core CLI:** `add`, `list`, `rm` working end to end on macOS ARM;
    migrate the existing discord-brave instance. (One sitting.)
-2. **M2 — Lifecycle:** `update-config`, `doctor`, Intel mac support,
+2. **M2, Lifecycle:** `update-config`, `doctor`, Intel mac support,
    `--keep-profile`, shellcheck clean, basic bats tests.
-3. **M3 — Public:** rename repo, README with screenshot demo, Homebrew tap,
+3. **M3, Public:** rename repo, README with screenshot demo, Homebrew tap,
    MIT license, CONTRIBUTING with the Firefox/Linux "help wanted" list.
 
 ## 9. Risks
@@ -184,17 +184,17 @@ Directory 700, confs 600. No central registry file — the directory listing
 
 What exists in this repo today (the hardcoded v0 that perbrowser generalizes):
 
-- `install.sh` — one-shot installer: downloads wireproxy v1.1.2
+- `install.sh`: one-shot installer that downloads wireproxy v1.1.2
   (SHA256-pinned, darwin_arm64), writes configs, creates launcher +
   `Discord Brave.app`, bootstraps the launchd agent. ~80% of what `add`
   needs, just parameterized by nothing.
-- `files/wireproxy.conf` — points at `~/.config/wireproxy/mullvad.conf`,
+- `files/wireproxy.conf`: points at `~/.config/wireproxy/mullvad.conf`,
   SOCKS5 on 127.0.0.1:1080.
-- `files/com.wireproxy.mullvad.plist` — launchd agent, KeepAlive, logs to
+- `files/com.wireproxy.mullvad.plist`: launchd agent, KeepAlive, logs to
   `~/.config/wireproxy/wireproxy.log`.
-- `files/discord-brave` — Brave launcher with the three critical flags
+- `files/discord-brave`: Brave launcher with the three critical flags
   (proxy-server, host-resolver-rules, force-webrtc-ip-handling-policy).
-- `files/Info.plist` — the .app wrapper manifest.
+- `files/Info.plist`: the .app wrapper manifest.
 
 Live on this machine: agent `com.wireproxy.mullvad` running, config at
 `~/.config/wireproxy/mullvad.conf` (Mullvad device "Square Bison",
@@ -209,7 +209,7 @@ Operational lessons from the 2026-07-28 key-rotation incident (bake into
   (`curl --proxy socks5h://127.0.0.1:<port> https://am.i.mullvad.net/json`).
 - `launchctl kickstart -k` can fail with "Operation not permitted" on a
   loaded agent; `bootout` + `bootstrap` is the reliable restart path. Note
-  `bootout` alone leaves the agent unloaded — always pair them.
+  `bootout` alone leaves the agent unloaded. Always pair them.
 - Claude Code's sandbox cannot run `launchctl` bootstrap/bootout/kickstart
   or `pkill` (including via the `!` prefix, which shares the sandbox). When
   implementing/testing, have the user run those specific commands in a real
