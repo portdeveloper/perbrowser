@@ -13,7 +13,7 @@
 #   perbrowser version
 set -eu
 
-VERSION="0.1.1"
+VERSION="0.1.2"
 
 WIREPROXY_VERSION="v1.1.2"
 WIREPROXY_SHA256_ARM64="30c6cd19221f1fc37c6c0ccf4efedb8c727d358846463c8f68b8b9931eefe35a"
@@ -49,14 +49,16 @@ capitalize() {
     printf '%s%s' "$first" "$rest"
 }
 
-# "work" "brave" -> "perbrowser - Brave through Work"
+# "work" "brave" -> "perbrowser - Work (Brave)"
 app_name_for() {
-    printf 'perbrowser - %s through %s' "$(capitalize "$2")" "$(capitalize "$1")"
+    printf 'perbrowser - %s (%s)' "$(capitalize "$1")" "$(capitalize "$2")"
 }
 
-# pre-0.2 launcher name ("Work (VPN)"); only used to clean up old installs
-legacy_app_name_for() {
-    printf '%s (VPN)' "$(capitalize "$1")"
+# Launcher names from older versions, kept only so they can be cleaned up.
+# 0.1.0: "Work (VPN)". 0.1.1: "perbrowser - Brave through Work".
+legacy_app_names_for() { # legacy_app_names_for <name> <browser>
+    printf '%s (VPN)\n' "$(capitalize "$1")"
+    printf 'perbrowser - %s through %s\n' "$(capitalize "$2")" "$(capitalize "$1")"
 }
 
 browser_app_for() {
@@ -204,7 +206,10 @@ write_app() { # write_app <name> <port> <browser>
     browser_app=$(browser_app_for "$3")
     app_name=$(app_name_for "$name" "$3")
     app="$APPS/$app_name.app"
-    rm -rf "$app" "$APPS/$(legacy_app_name_for "$name").app"
+    rm -rf "$app"
+    legacy_app_names_for "$name" "$3" | while IFS= read -r old; do
+        rm -rf "$APPS/$old.app"
+    done
     mkdir -p "$app/Contents/MacOS"
     cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -502,8 +507,10 @@ cmd_rm() {
     rm -f "$AGENTS/$label.plist"
     for b in brave chrome edge chromium; do
         rm -rf "$APPS/$(app_name_for "$name" "$b").app"
+        legacy_app_names_for "$name" "$b" | while IFS= read -r old; do
+            rm -rf "$APPS/$old.app"
+        done
     done
-    rm -rf "$APPS/$(legacy_app_name_for "$name").app"
     if [ $keep_profile -eq 1 ]; then
         for f in "$dir"/*; do
             [ "$(basename "$f")" = "profile" ] && continue

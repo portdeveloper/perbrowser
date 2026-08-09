@@ -120,7 +120,7 @@ add_instance() { # add_instance [name] [browser]
     grep -q 'bootstrap' "$HOME/launchctl.log"
 
     # Launcher app with the three leak-prevention flags.
-    launcher="$HOME/Applications/perbrowser - Chrome through Work.app/Contents/MacOS/launcher"
+    launcher="$HOME/Applications/perbrowser - Work (Chrome).app/Contents/MacOS/launcher"
     [ -x "$launcher" ]
     grep -q 'Google Chrome' "$launcher"
     grep -q -- '--proxy-server="socks5://127.0.0.1:1080"' "$launcher"
@@ -220,7 +220,7 @@ add_instance() { # add_instance [name] [browser]
 @test "doctor regenerates a launcher with missing flags" {
     add_instance work
     touch "$HOME/.agent_running" "$HOME/.port_listening"
-    launcher="$HOME/Applications/perbrowser - Brave through Work.app/Contents/MacOS/launcher"
+    launcher="$HOME/Applications/perbrowser - Work (Brave).app/Contents/MacOS/launcher"
     printf '#!/bin/sh\nexec open -na "Brave Browser"\n' > "$launcher"
 
     run "$PB" doctor work
@@ -244,7 +244,7 @@ add_instance() { # add_instance [name] [browser]
     [ "$status" -eq 0 ]
     [ ! -e "$HOME/.config/perbrowser/work" ]
     [ ! -e "$HOME/Library/LaunchAgents/com.perbrowser.work.plist" ]
-    [ ! -e "$HOME/Applications/perbrowser - Brave through Work.app" ]
+    [ ! -e "$HOME/Applications/perbrowser - Work (Brave).app" ]
     grep -q 'bootout' "$HOME/launchctl.log"
 }
 
@@ -254,6 +254,26 @@ add_instance() { # add_instance [name] [browser]
     run "$PB" rm work
     [ "$status" -eq 0 ]
     [ ! -e "$HOME/Applications/Work (VPN).app" ]
+}
+
+@test "rm cleans up a 0.1.1 'Browser through Name' launcher" {
+    add_instance work
+    mkdir -p "$HOME/Applications/perbrowser - Brave through Work.app/Contents/MacOS"
+    run "$PB" rm work
+    [ "$status" -eq 0 ]
+    [ ! -e "$HOME/Applications/perbrowser - Brave through Work.app" ]
+}
+
+@test "doctor renames a 0.1.1 launcher to the current name" {
+    add_instance work
+    touch "$HOME/.agent_running" "$HOME/.port_listening"
+    rm -rf "$HOME/Applications/perbrowser - Work (Brave).app"
+    mkdir -p "$HOME/Applications/perbrowser - Brave through Work.app/Contents/MacOS"
+
+    run "$PB" doctor work
+    [ "$status" -eq 0 ]
+    [ -x "$HOME/Applications/perbrowser - Work (Brave).app/Contents/MacOS/launcher" ]
+    [ ! -e "$HOME/Applications/perbrowser - Brave through Work.app" ]
 }
 
 @test "rm --keep-profile preserves the profile directory" {
