@@ -17,7 +17,7 @@
 #   perbrowser version
 set -eu
 
-VERSION="0.2.0"
+VERSION="0.2.1"
 
 WIREPROXY_VERSION="v1.1.2"
 WIREPROXY_SHA256_DARWIN_ARM64="30c6cd19221f1fc37c6c0ccf4efedb8c727d358846463c8f68b8b9931eefe35a"
@@ -115,7 +115,11 @@ browser_bin_for() {
 }
 
 file_mode() {
-    stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1"
+    if [ "$(uname)" = "Darwin" ]; then
+        stat -f '%Lp' "$1"
+    else
+        stat -c '%a' "$1"
+    fi
 }
 
 sha256_file() {

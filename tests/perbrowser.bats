@@ -5,7 +5,11 @@
 # Runs identically on both macOS and Linux CI runners.
 
 file_mode() {
-    stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1"
+    if [ "$(uname)" = "Darwin" ]; then
+        stat -f '%Lp' "$1"
+    else
+        stat -c '%a' "$1"
+    fi
 }
 
 setup() {
