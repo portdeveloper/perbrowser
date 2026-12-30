@@ -2,35 +2,51 @@
 # perbrowser: one VPN per browser.
 # Manages N isolated Chromium-family browser instances, each routed through
 # its own userspace WireGuard tunnel (wireproxy) exposing a local SOCKS5 port.
+# Supports macOS (launchd + .app) and Linux (systemd --user + .desktop).
 # No root, no kernel extensions, no interference with other VPNs.
 #
 # Usage:
 #   perbrowser add <name> <wg.conf> [--browser brave|chrome|edge|chromium]
-#   perbrowser list
+#   perbrowser list [--json]
+#   perbrowser open <name>
+#   perbrowser start|stop|restart <name>
+#   perbrowser logs <name> [-n <lines>] [-f]
 #   perbrowser update-config <name> <new.conf>
 #   perbrowser doctor [name]
 #   perbrowser rm <name> [--keep-profile]
 #   perbrowser version
 set -eu
 
-VERSION="0.1.2"
+VERSION="0.2.0"
 
 WIREPROXY_VERSION="v1.1.2"
-WIREPROXY_SHA256_ARM64="30c6cd19221f1fc37c6c0ccf4efedb8c727d358846463c8f68b8b9931eefe35a"
-WIREPROXY_SHA256_AMD64="044db5c94e1558845f793542f26d490a369f50b422c0b5d6f59f341e0d498b68"
+WIREPROXY_SHA256_DARWIN_ARM64="30c6cd19221f1fc37c6c0ccf4efedb8c727d358846463c8f68b8b9931eefe35a"
+WIREPROXY_SHA256_DARWIN_AMD64="044db5c94e1558845f793542f26d490a369f50b422c0b5d6f59f341e0d498b68"
+WIREPROXY_SHA256_LINUX_ARM64="aa234db9ef0b2774cb04a79f391bd41c2ededd815fc1a1c720cfdc693c70898d"
+WIREPROXY_SHA256_LINUX_AMD64="b7dcff8f6e9d3410364e432aff24154eaa8db8206e0c6faac35d6c6ab06dac51"
 
-ROOT="$HOME/.config/perbrowser"
+ROOT="${XDG_CONFIG_HOME:-$HOME/.config}/perbrowser"
 BIN_DIR="$HOME/.local/bin"
 AGENTS="$HOME/Library/LaunchAgents"
 APPS="$HOME/Applications"
+SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 PORT_BASE=1080
 
 die() { printf 'perbrowser: %s\n' "$*" >&2; exit 1; }
 info() { printf '==> %s\n' "$*"; }
 
 usage() {
-    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^set -eu$/{ /^#/s/^# \{0,1\}//p; }' "$0"
     exit "${1:-0}"
+}
+
+detect_platform() {
+    case "${PERBROWSER_OS:-$(uname)}" in
+        Darwin|macos) PLATFORM="macos" ;;
+        Linux|linux)  PLATFORM="linux" ;;
+        *) die "unsupported OS '${PERBROWSER_OS:-$(uname)}' (macOS and Linux supported)" ;;
+    esac
 }
 
 # ---------- helpers ----------
@@ -42,6 +58,7 @@ validate_name() {
 }
 
 label_for() { printf 'com.perbrowser.%s' "$1"; }
+unit_for() { printf 'perbrowser-%s.service' "$1"; }
 
 capitalize() {
     first=$(printf '%s' "$1" | cut -c1 | tr '[:lower:]' '[:upper:]')
@@ -54,7 +71,7 @@ app_name_for() {
     printf 'perbrowser - %s (%s)' "$(capitalize "$1")" "$(capitalize "$2")"
 }
 
-# Launcher names from older versions, kept only so they can be cleaned up.
+# Launcher names from older macOS versions, kept only so they can be cleaned up.
 # 0.1.0: "Work (VPN)". 0.1.1: "perbrowser - Brave through Work".
 legacy_app_names_for() { # legacy_app_names_for <name> <browser>
     printf '%s (VPN)\n' "$(capitalize "$1")"
@@ -71,6 +88,46 @@ browser_app_for() {
     esac
 }
 
+browser_bin_for() {
+    case "$1" in
+        brave)
+            for b in brave-browser brave; do
+                command -v "$b" >/dev/null 2>&1 && { printf '%s' "$b"; return 0; }
+            done
+            printf 'brave-browser' ;;
+        chrome)
+            for b in google-chrome google-chrome-stable; do
+                command -v "$b" >/dev/null 2>&1 && { printf '%s' "$b"; return 0; }
+            done
+            printf 'google-chrome' ;;
+        edge)
+            for b in microsoft-edge microsoft-edge-stable; do
+                command -v "$b" >/dev/null 2>&1 && { printf '%s' "$b"; return 0; }
+            done
+            printf 'microsoft-edge' ;;
+        chromium)
+            for b in chromium chromium-browser; do
+                command -v "$b" >/dev/null 2>&1 && { printf '%s' "$b"; return 0; }
+            done
+            printf 'chromium' ;;
+        *) die "unsupported browser '$1' (brave|chrome|edge|chromium)" ;;
+    esac
+}
+
+file_mode() {
+    stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1"
+}
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        die "need sha256sum or shasum to verify checksums"
+    fi
+}
+
 state_get() { # state_get <name> <key>
     sed -n "s/^$2=//p" "$ROOT/$1/state"
 }
@@ -85,24 +142,42 @@ validate_conf() {
     [ -f "$1" ] || die "no such file: $1"
     grep -q '^[[:space:]]*PrivateKey[[:space:]]*=' "$1" || die "$1 has no PrivateKey. Is it a WireGuard config?"
     grep -q '^[[:space:]]*Endpoint[[:space:]]*=' "$1" || die "$1 has no Endpoint. Is it a WireGuard config?"
-    perms=$(stat -f '%Lp' "$1")
+    perms=$(file_mode "$1")
     case "$perms" in
         *00) ;; # only the owner has access
         *) printf 'warning: %s is accessible by others (mode %s). It contains a private key.\n' "$1" "$perms" >&2 ;;
     esac
 }
 
+port_listening() {
+    if [ "$PLATFORM" = "linux" ] && command -v ss >/dev/null 2>&1; then
+        out=$(ss -H -ltn "sport = :$1" 2>/dev/null || true)
+        [ -n "$out" ]
+    else
+        lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1
+    fi
+}
+
+# Returns 0 (true) if the port is observed listening on a non-loopback address.
+port_exposed_outside_loopback() {
+    if [ "$PLATFORM" = "linux" ] && command -v ss >/dev/null 2>&1; then
+        out=$(ss -H -ltn "sport = :$1" 2>/dev/null || true)
+        [ -n "$out" ] || return 1
+        printf '%s\n' "$out" | awk '{print $4}' | grep -Eq "(^0\\.0\\.0\\.0:|^\\*:|^\\[::\\]:|^:::)$1$"
+    else
+        out=$(lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>/dev/null || true)
+        [ -n "$out" ] || return 1
+        printf '%s\n' "$out" | grep -Eq "TCP (\\*|0\\.0\\.0\\.0|\\[::\\]):$1 \\(LISTEN\\)"
+    fi
+}
+
 port_in_use() { # true if something listens on the port or an instance claims it
-    lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1 && return 0
+    port_listening "$1" && return 0
     for s in "$ROOT"/*/state; do
         [ -f "$s" ] || continue
         [ "$(sed -n 's/^port=//p' "$s")" = "$1" ] && return 0
     done
     return 1
-}
-
-port_listening() {
-    lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1
 }
 
 next_free_port() {
@@ -116,22 +191,28 @@ next_free_port() {
 
 install_wireproxy() {
     [ -x "$BIN_DIR/wireproxy" ] && return 0
-    case "$(uname -m)" in
-        arm64)  arch=darwin_arm64; sha=$WIREPROXY_SHA256_ARM64 ;;
-        x86_64) arch=darwin_amd64; sha=$WIREPROXY_SHA256_AMD64 ;;
-        *) die "unsupported architecture: $(uname -m)" ;;
+    raw_arch="${PERBROWSER_ARCH:-$(uname -m)}"
+    case "$PLATFORM:$raw_arch" in
+        macos:arm64|macos:aarch64)  arch=darwin_arm64; sha=$WIREPROXY_SHA256_DARWIN_ARM64 ;;
+        macos:x86_64|macos:amd64)   arch=darwin_amd64; sha=$WIREPROXY_SHA256_DARWIN_AMD64 ;;
+        linux:arm64|linux:aarch64)  arch=linux_arm64;  sha=$WIREPROXY_SHA256_LINUX_ARM64 ;;
+        linux:x86_64|linux:amd64)   arch=linux_amd64;  sha=$WIREPROXY_SHA256_LINUX_AMD64 ;;
+        *) die "unsupported platform/architecture: $PLATFORM/$raw_arch" ;;
     esac
     info "Installing wireproxy $WIREPROXY_VERSION ($arch)"
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     curl -fsSL -o "$tmp/wireproxy.tar.gz" \
         "https://github.com/windtf/wireproxy/releases/download/$WIREPROXY_VERSION/wireproxy_${arch}.tar.gz"
-    printf '%s  %s\n' "$sha" "$tmp/wireproxy.tar.gz" | shasum -a 256 -c - >/dev/null \
-        || die "wireproxy checksum mismatch. Refusing to install."
+    actual=$(sha256_file "$tmp/wireproxy.tar.gz")
+    [ "$actual" = "$sha" ] || die "wireproxy checksum mismatch. Refusing to install."
     tar xzf "$tmp/wireproxy.tar.gz" -C "$tmp" wireproxy
-    mkdir -p "$BIN_DIR"
+    mkdir -p "$BIN_DIR" "$ROOT"
+    chmod 700 "$ROOT"
     mv "$tmp/wireproxy" "$BIN_DIR/wireproxy"
     chmod +x "$BIN_DIR/wireproxy"
+    sha256_file "$BIN_DIR/wireproxy" > "$ROOT/.wireproxy.sha256"
+    chmod 600 "$ROOT/.wireproxy.sha256"
     rm -rf "$tmp"
     trap - EXIT
 }
@@ -147,32 +228,97 @@ exit_ip() { # exit_ip <port> [timeout]
     printf '%s %s' "$ip" "${country:-?}"
 }
 
-agent_state() { # running | loaded | not loaded
-    if out=$(launchctl print "gui/$(id -u)/$(label_for "$1")" 2>/dev/null); then
-        if printf '%s' "$out" | grep -q 'state = running'; then
-            printf 'running'
-        else
-            printf 'loaded'
-        fi
+# Direct (unproxied) public IP, used by doctor to verify the tunnel actually
+# changes egress IP. Best-effort; returns non-zero if direct egress is blocked.
+direct_ip() { # direct_ip [timeout]
+    out=$(curl -s --max-time "${1:-5}" https://ipinfo.io/json) || return 1
+    ip=$(printf '%s' "$out" | sed -n 's/.*"ip"[^"]*"\([^"]*\)".*/\1/p')
+    [ -n "$ip" ] || return 1
+    printf '%s' "$ip"
+}
+
+# ---------- service management (launchd on macOS, systemd --user on Linux) ----------
+
+service_file_for() {
+    if [ "$PLATFORM" = "macos" ]; then
+        printf '%s/%s.plist' "$AGENTS" "$(label_for "$1")"
     else
-        printf 'not loaded'
+        printf '%s/%s' "$SYSTEMD_DIR" "$(unit_for "$1")"
     fi
 }
 
-# bootout + bootstrap: the reliable restart path (kickstart -k can fail with
-# "Operation not permitted" on a loaded agent). bootout alone leaves the
-# agent unloaded. Always pair them.
-restart_agent() {
-    label=$(label_for "$1")
-    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-    launchctl bootstrap "gui/$(id -u)" "$AGENTS/$label.plist"
+service_label_for() {
+    if [ "$PLATFORM" = "macos" ]; then
+        label_for "$1"
+    else
+        unit_for "$1"
+    fi
 }
 
-write_plist() { # write_plist <name>
-    label=$(label_for "$1")
+agent_state() { # running | loaded | not loaded
+    if [ "$PLATFORM" = "macos" ]; then
+        if out=$(launchctl print "gui/$(id -u)/$(label_for "$1")" 2>/dev/null); then
+            if printf '%s' "$out" | grep -q 'state = running'; then
+                printf 'running'
+            else
+                printf 'loaded'
+            fi
+        else
+            printf 'not loaded'
+        fi
+    else
+        unit=$(unit_for "$1")
+        state=$(systemctl --user is-active "$unit" 2>/dev/null || true)
+        case "$state" in
+            active)                printf 'running' ;;
+            activating|reloading)  printf 'loaded' ;;
+            *)                     printf 'not loaded' ;;
+        esac
+    fi
+}
+
+start_agent() {
+    if [ "$PLATFORM" = "macos" ]; then
+        label=$(label_for "$1")
+        launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+        launchctl bootstrap "gui/$(id -u)" "$AGENTS/$label.plist"
+    else
+        unit=$(unit_for "$1")
+        systemctl --user daemon-reload
+        systemctl --user enable --now "$unit"
+    fi
+}
+
+stop_agent() {
+    if [ "$PLATFORM" = "macos" ]; then
+        label=$(label_for "$1")
+        launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    else
+        unit=$(unit_for "$1")
+        systemctl --user stop "$unit" 2>/dev/null || true
+    fi
+}
+
+# macOS: bootout + bootstrap is the reliable restart path (kickstart -k can
+# fail with "Operation not permitted" on a loaded agent).
+# Linux: daemon-reload + enable + restart ensures unit edits take effect.
+restart_agent() {
+    if [ "$PLATFORM" = "macos" ]; then
+        start_agent "$1"
+    else
+        unit=$(unit_for "$1")
+        systemctl --user daemon-reload
+        systemctl --user enable "$unit" 2>/dev/null || true
+        systemctl --user restart "$unit"
+    fi
+}
+
+write_service() { # write_service <name>
     dir="$ROOT/$1"
-    mkdir -p "$AGENTS"
-    cat > "$AGENTS/$label.plist" <<EOF
+    if [ "$PLATFORM" = "macos" ]; then
+        label=$(label_for "$1")
+        mkdir -p "$AGENTS"
+        cat > "$AGENTS/$label.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -198,20 +344,68 @@ write_plist() { # write_plist <name>
 </dict>
 </plist>
 EOF
+    else
+        unit=$(unit_for "$1")
+        mkdir -p "$SYSTEMD_DIR"
+        cat > "$SYSTEMD_DIR/$unit" <<EOF
+[Unit]
+Description=perbrowser WireGuard tunnel ($1)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$BIN_DIR/wireproxy -c $dir/wireproxy.conf
+Restart=always
+RestartSec=3
+StandardOutput=append:$dir/wireproxy.log
+StandardError=append:$dir/wireproxy.log
+
+[Install]
+WantedBy=default.target
+EOF
+    fi
 }
 
-write_app() { # write_app <name> <port> <browser>
-    name=$1; port=$2
+remove_service() { # remove_service <name>
+    if [ "$PLATFORM" = "macos" ]; then
+        label=$(label_for "$1")
+        launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+        rm -f "$AGENTS/$label.plist"
+    else
+        unit=$(unit_for "$1")
+        systemctl --user disable --now "$unit" 2>/dev/null || true
+        rm -f "$SYSTEMD_DIR/$unit"
+        systemctl --user daemon-reload 2>/dev/null || true
+    fi
+}
+
+# ---------- browser launchers (.app on macOS, script + .desktop on Linux) ----------
+
+launcher_path_for() { # launcher_path_for <name> <browser>
+    if [ "$PLATFORM" = "macos" ]; then
+        printf '%s/%s.app/Contents/MacOS/launcher' "$APPS" "$(app_name_for "$1" "$2")"
+    else
+        printf '%s/%s/launcher' "$ROOT" "$1"
+    fi
+}
+
+desktop_file_for() {
+    printf '%s/perbrowser-%s.desktop' "$DESKTOP_DIR" "$1"
+}
+
+write_launcher() { # write_launcher <name> <port> <browser>
+    name=$1; port=$2; browser=$3
     dir="$ROOT/$name"
-    browser_app=$(browser_app_for "$3")
-    app_name=$(app_name_for "$name" "$3")
-    app="$APPS/$app_name.app"
-    rm -rf "$app"
-    legacy_app_names_for "$name" "$3" | while IFS= read -r old; do
-        rm -rf "$APPS/$old.app"
-    done
-    mkdir -p "$app/Contents/MacOS"
-    cat > "$app/Contents/Info.plist" <<EOF
+    app_name=$(app_name_for "$name" "$browser")
+    if [ "$PLATFORM" = "macos" ]; then
+        browser_app=$(browser_app_for "$browser")
+        app="$APPS/$app_name.app"
+        rm -rf "$app"
+        legacy_app_names_for "$name" "$browser" | while IFS= read -r old; do
+            rm -rf "$APPS/$old.app"
+        done
+        mkdir -p "$app/Contents/MacOS"
+        cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -233,7 +427,7 @@ write_app() { # write_app <name> <port> <browser>
 </dict>
 </plist>
 EOF
-    cat > "$app/Contents/MacOS/launcher" <<EOF
+        cat > "$app/Contents/MacOS/launcher" <<EOF
 #!/bin/sh
 # Generated by perbrowser for instance '$name'. Do not edit; rm + add instead.
 # Isolated profile hardwired to the wireproxy SOCKS5 tunnel; WebRTC pinned to
@@ -244,7 +438,48 @@ exec open -na "$browser_app" --args \\
   --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \\
   --force-webrtc-ip-handling-policy=disable_non_proxied_udp
 EOF
-    chmod +x "$app/Contents/MacOS/launcher"
+        chmod +x "$app/Contents/MacOS/launcher"
+    else
+        browser_bin=$(browser_bin_for "$browser")
+        launcher="$dir/launcher"
+        cat > "$launcher" <<EOF
+#!/bin/sh
+# Generated by perbrowser for instance '$name'. Do not edit; rm + add instead.
+# Isolated profile hardwired to the wireproxy SOCKS5 tunnel; WebRTC pinned to
+# proxied transports so voice/video can't leak the real IP.
+exec "$browser_bin" \\
+  --user-data-dir="$dir/profile" \\
+  --proxy-server="socks5://127.0.0.1:$port" \\
+  --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1" \\
+  --force-webrtc-ip-handling-policy=disable_non_proxied_udp \\
+  "\$@"
+EOF
+        chmod +x "$launcher"
+        mkdir -p "$DESKTOP_DIR"
+        cat > "$(desktop_file_for "$name")" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$app_name
+Comment=Isolated $(capitalize "$browser") via perbrowser WireGuard tunnel ($name)
+Exec=$launcher %U
+Terminal=false
+Categories=Network;WebBrowser;
+StartupNotify=true
+EOF
+    fi
+}
+
+remove_launchers() { # remove_launchers <name>
+    if [ "$PLATFORM" = "macos" ]; then
+        for b in brave chrome edge chromium; do
+            rm -rf "$APPS/$(app_name_for "$1" "$b").app"
+            legacy_app_names_for "$1" "$b" | while IFS= read -r old; do
+                rm -rf "$APPS/$old.app"
+            done
+        done
+    else
+        rm -f "$(desktop_file_for "$1")" "$ROOT/$1/launcher"
+    fi
 }
 
 # Poll real traffic through the tunnel for up to ~30s; prints "IP COUNTRY".
@@ -315,40 +550,157 @@ browser=$browser
 created=$(date +%Y-%m-%dT%H:%M:%S)
 EOF
 
-    write_plist "$name"
-    info "Loading launchd agent $(label_for "$name")"
+    write_service "$name"
+    info "Starting service $(service_label_for "$name")"
     restart_agent "$name"
 
-    write_app "$name" "$port" "$browser"
+    write_launcher "$name" "$port" "$browser"
 
     info "Verifying tunnel (up to 30s)"
     result=$(verify_tunnel "$name" "$port") || exit 1
     info "Tunnel up: exit $result"
-    info "Done. Launch '$(app_name_for "$name" "$browser")' from Spotlight."
+    if [ "$PLATFORM" = "macos" ]; then
+        info "Done. Launch '$(app_name_for "$name" "$browser")' from Spotlight or run: perbrowser open $name"
+    else
+        info "Done. Launch '$(app_name_for "$name" "$browser")' from your app launcher or run: perbrowser open $name"
+    fi
     offer_delete_source "$conf"
 }
 
 # ---------- list ----------
 
 cmd_list() {
+    json=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --json) json=1; shift ;;
+            -*) die "unknown option '$1'" ;;
+            *) die "unexpected argument '$1'" ;;
+        esac
+    done
+
     found=0
     fmt='%-12s %-10s %-6s %-11s %s\n'
+    [ $json -eq 1 ] && printf '['
     for dir in "$ROOT"/*/; do
         [ -f "$dir/state" ] || continue
-        if [ $found -eq 0 ]; then
-            # shellcheck disable=SC2059
-            printf "$fmt" NAME BROWSER PORT AGENT TUNNEL
-            found=1
-        fi
         name=$(basename "$dir")
         port=$(state_get "$name" port)
         browser=$(state_get "$name" browser)
         agent=$(agent_state "$name")
-        tunnel=$(exit_ip "$port" 8) || tunnel="DEAD"
-        # shellcheck disable=SC2059
-        printf "$fmt" "$name" "$browser" "$port" "$agent" "$tunnel"
+        if tunnel=$(exit_ip "$port" 8); then
+            healthy="true"
+            exit_addr=${tunnel%% *}
+            exit_cc=${tunnel#* }
+        else
+            tunnel="DEAD"
+            healthy="false"
+            exit_addr=""
+            exit_cc=""
+        fi
+        if [ $json -eq 1 ]; then
+            [ $found -eq 1 ] && printf ','
+            printf '{"name":"%s","browser":"%s","port":%s,"agent":"%s","exit_ip":%s,"country":%s,"healthy":%s}' \
+                "$name" "$browser" "$port" "$agent" \
+                "$([ -n "$exit_addr" ] && printf '"%s"' "$exit_addr" || printf 'null')" \
+                "$([ -n "$exit_cc" ] && printf '"%s"' "$exit_cc" || printf 'null')" \
+                "$healthy"
+            found=1
+        else
+            if [ $found -eq 0 ]; then
+                # shellcheck disable=SC2059
+                printf "$fmt" NAME BROWSER PORT AGENT TUNNEL
+                found=1
+            fi
+            # shellcheck disable=SC2059
+            printf "$fmt" "$name" "$browser" "$port" "$agent" "$tunnel"
+        fi
     done
-    [ $found -eq 1 ] || printf 'No instances. Try: perbrowser add <name> <wg.conf>\n'
+    if [ $json -eq 1 ]; then
+        printf ']\n'
+    elif [ $found -eq 0 ]; then
+        printf 'No instances. Try: perbrowser add <name> <wg.conf>\n'
+    fi
+}
+
+# ---------- start / stop / restart / open / logs ----------
+
+cmd_start() {
+    [ $# -eq 1 ] || usage 1
+    name=$1
+    require_instance "$name"
+    port=$(state_get "$name" port)
+    [ -f "$(service_file_for "$name")" ] || write_service "$name"
+    info "Starting $(service_label_for "$name")"
+    start_agent "$name"
+    info "Verifying tunnel (up to 30s)"
+    result=$(verify_tunnel "$name" "$port") || exit 1
+    info "Tunnel up: exit $result"
+}
+
+cmd_stop() {
+    [ $# -eq 1 ] || usage 1
+    name=$1
+    require_instance "$name"
+    info "Stopping $(service_label_for "$name")"
+    stop_agent "$name"
+    info "Stopped '$name' (config and profile kept)."
+}
+
+cmd_restart() {
+    [ $# -eq 1 ] || usage 1
+    name=$1
+    require_instance "$name"
+    port=$(state_get "$name" port)
+    [ -f "$(service_file_for "$name")" ] || write_service "$name"
+    info "Restarting $(service_label_for "$name")"
+    restart_agent "$name"
+    info "Verifying tunnel (up to 30s)"
+    result=$(verify_tunnel "$name" "$port") || exit 1
+    info "Tunnel up: exit $result"
+}
+
+cmd_open() {
+    [ $# -eq 1 ] || usage 1
+    name=$1
+    require_instance "$name"
+    port=$(state_get "$name" port)
+    browser=$(state_get "$name" browser)
+    if [ "$(agent_state "$name")" != "running" ]; then
+        die "instance '$name' is not running. Run: perbrowser start $name"
+    fi
+    launcher=$(launcher_path_for "$name" "$browser")
+    [ -x "$launcher" ] || write_launcher "$name" "$port" "$browser"
+    info "Opening '$(app_name_for "$name" "$browser")'"
+    if [ "$PLATFORM" = "macos" ]; then
+        open -a "$APPS/$(app_name_for "$name" "$browser").app"
+    else
+        "$launcher" >/dev/null 2>&1 &
+    fi
+}
+
+cmd_logs() {
+    name=""; lines=50; follow=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -n|--lines) [ $# -ge 2 ] || die "$1 needs a number"; lines=$2; shift 2 ;;
+            -f|--follow) follow=1; shift ;;
+            -*) die "unknown option '$1'" ;;
+            *) [ -z "$name" ] || die "unexpected argument '$1'"; name=$1; shift ;;
+        esac
+    done
+    [ -n "$name" ] || usage 1
+    require_instance "$name"
+    case "$lines" in
+        *[!0-9]*|'') die "lines must be a positive integer: '$lines'" ;;
+    esac
+    log="$ROOT/$name/wireproxy.log"
+    [ -f "$log" ] || die "no log file yet at $log"
+    if [ $follow -eq 1 ]; then
+        tail -n "$lines" -f "$log"
+    else
+        tail -n "$lines" "$log"
+    fi
 }
 
 # ---------- update-config ----------
@@ -364,7 +716,7 @@ cmd_update_config() {
     info "Swapping config for '$name'"
     cp "$conf" "$dir/wg.conf"
     chmod 600 "$dir/wg.conf"
-    info "Restarting agent $(label_for "$name")"
+    info "Restarting service $(service_label_for "$name")"
     restart_agent "$name"
     info "Verifying tunnel (up to 30s)"
     result=$(verify_tunnel "$name" "$port") || exit 1
@@ -387,7 +739,7 @@ doctor_instance() {
     dir="$ROOT/$name"
     port=$(state_get "$name" port)
     browser=$(state_get "$name" browser)
-    label=$(label_for "$name")
+    svc_file=$(service_file_for "$name")
     printf '%s:\n' "$name"
 
     if [ -z "$port" ] || [ -z "$browser" ]; then
@@ -399,35 +751,59 @@ doctor_instance() {
     # File permissions: safe to fix in place.
     fixed_perms=0
     for d in "$ROOT" "$dir"; do
-        [ "$(stat -f '%Lp' "$d")" = "700" ] || { chmod 700 "$d"; fixed_perms=1; }
+        [ "$(file_mode "$d")" = "700" ] || { chmod 700 "$d"; fixed_perms=1; }
     done
-    [ "$(stat -f '%Lp' "$dir/wg.conf")" = "600" ] || { chmod 600 "$dir/wg.conf"; fixed_perms=1; }
+    [ "$(file_mode "$dir/wg.conf")" = "600" ] || { chmod 600 "$dir/wg.conf"; fixed_perms=1; }
     if [ $fixed_perms -eq 1 ]; then
         report fixed "permissions tightened (dir 700, wg.conf 600)"
     else
         report ok "permissions (dir 700, wg.conf 600)"
     fi
 
-    # launchd plist: regenerating our own file is safe.
-    if [ ! -f "$AGENTS/$label.plist" ]; then
-        write_plist "$name"
-        report fixed "launchd plist was missing. Regenerated"
+    # wireproxy binary presence and installed SHA256 integrity.
+    if [ ! -x "$BIN_DIR/wireproxy" ]; then
+        report FAIL "wireproxy binary missing at $BIN_DIR/wireproxy"
+    elif [ -f "$ROOT/.wireproxy.sha256" ]; then
+        expected_sha=$(sed -n '1p' "$ROOT/.wireproxy.sha256")
+        actual_sha=$(sha256_file "$BIN_DIR/wireproxy")
+        if [ "$actual_sha" = "$expected_sha" ]; then
+            report ok "wireproxy binary checksum verified"
+        else
+            report FAIL "wireproxy binary checksum mismatch at $BIN_DIR/wireproxy"
+            printf '         to fix: rm -f %s && perbrowser add ...\n' "$BIN_DIR/wireproxy"
+        fi
     else
-        report ok "launchd plist present"
+        report ok "wireproxy binary present"
     fi
 
-    # Agent state: bootstrap/restart is safe and reversible.
+    # Service config (launchd plist or systemd user unit): regenerating is safe.
+    if [ ! -f "$svc_file" ]; then
+        write_service "$name"
+        if [ "$PLATFORM" = "macos" ]; then
+            report fixed "launchd plist was missing. Regenerated"
+        else
+            report fixed "systemd unit was missing. Regenerated"
+        fi
+    else
+        if [ "$PLATFORM" = "macos" ]; then
+            report ok "launchd plist present"
+        else
+            report ok "systemd unit present"
+        fi
+    fi
+
+    # Service state: starting/restarting is safe and reversible.
     case "$(agent_state "$name")" in
-        running) report ok "launchd agent running" ;;
+        running) report ok "service running ($(service_label_for "$name"))" ;;
         loaded)
             restart_agent "$name"
-            report fixed "agent loaded but not running. Restarted" ;;
+            report fixed "service loaded but not running. Restarted" ;;
         "not loaded")
             restart_agent "$name"
-            report fixed "agent was not loaded. Bootstrapped" ;;
+            report fixed "service was not loaded. Bootstrapped" ;;
     esac
 
-    # Port listening.
+    # Port listening + loopback-only bind check.
     listening=0
     for _ in 1 2 3; do
         if port_listening "$port"; then listening=1; break; fi
@@ -439,33 +815,61 @@ doctor_instance() {
         report FAIL "nothing listening on port $port. Check $dir/wireproxy.log"
     fi
 
+    if ! grep -q "^BindAddress = 127\\.0\\.0\\.1:$port\$" "$dir/wireproxy.conf"; then
+        report FAIL "wireproxy.conf BindAddress is not 127.0.0.1:$port"
+    elif port_exposed_outside_loopback "$port"; then
+        report FAIL "port $port is listening outside loopback (127.0.0.1)"
+    else
+        report ok "loopback-only bind (127.0.0.1:$port)"
+    fi
+
     # Real traffic through the tunnel. socks5h resolves DNS through the
     # tunnel too, so this is the traffic AND DNS check. A rotated/deleted
     # key still logs handshakes; only real traffic proves health.
+    tunnel_ok=0
     if result=$(exit_ip "$port" 10); then
         report ok "tunnel traffic + DNS (exit $result)"
+        tunnel_ok=1
     else
-        # One safe retry: restart the agent, give it a moment.
+        # One safe retry: restart the service, give it a moment.
         restart_agent "$name" 2>/dev/null || true
         sleep 5
         if result=$(exit_ip "$port" 10); then
-            report fixed "tunnel was dead. Agent restart recovered it (exit $result)"
+            report fixed "tunnel was dead. Service restart recovered it (exit $result)"
+            tunnel_ok=1
         else
             report FAIL "no traffic through the tunnel (handshake logs can look fine when the key is rotated)"
             printf '         to fix: perbrowser update-config %s <new.conf>\n' "$name"
         fi
     fi
 
-    # Launcher app with the three leak-prevention flags: regenerate if off.
-    launcher="$APPS/$(app_name_for "$name" "$browser").app/Contents/MacOS/launcher"
-    if [ -f "$launcher" ] \
+    # Direct vs. tunnel IP leak check: verify traffic actually leaves through a
+    # different IP than the host's direct connection.
+    if [ $tunnel_ok -eq 1 ]; then
+        tunnel_ip=${result%% *}
+        if host_ip=$(direct_ip 5); then
+            if [ "$host_ip" = "$tunnel_ip" ]; then
+                report FAIL "IP leak: tunnel exit ($tunnel_ip) matches direct IP ($host_ip)"
+            else
+                report ok "no IP leak (direct $host_ip != tunnel $tunnel_ip)"
+            fi
+        fi
+    fi
+
+    # Launcher with the three leak-prevention flags: regenerate if missing/drifted.
+    launcher=$(launcher_path_for "$name" "$browser")
+    desktop_ok=1
+    if [ "$PLATFORM" = "linux" ] && [ ! -f "$(desktop_file_for "$name")" ]; then
+        desktop_ok=0
+    fi
+    if [ -x "$launcher" ] && [ $desktop_ok -eq 1 ] \
         && grep -q -- "--proxy-server=\"socks5://127.0.0.1:$port\"" "$launcher" \
         && grep -q -- '--host-resolver-rules' "$launcher" \
         && grep -q -- '--force-webrtc-ip-handling-policy=disable_non_proxied_udp' "$launcher"; then
-        report ok "launcher app flags (proxy, DNS, WebRTC)"
+        report ok "launcher flags (proxy, DNS, WebRTC)"
     else
-        write_app "$name" "$port" "$browser"
-        report fixed "launcher app missing or flags wrong. Regenerated"
+        write_launcher "$name" "$port" "$browser"
+        report fixed "launcher missing or flags wrong. Regenerated"
     fi
 }
 
@@ -501,16 +905,9 @@ cmd_rm() {
     dir="$ROOT/$name"
     [ -d "$dir" ] || die "no such instance: $name"
 
-    label=$(label_for "$name")
     info "Removing instance '$name'"
-    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-    rm -f "$AGENTS/$label.plist"
-    for b in brave chrome edge chromium; do
-        rm -rf "$APPS/$(app_name_for "$name" "$b").app"
-        legacy_app_names_for "$name" "$b" | while IFS= read -r old; do
-            rm -rf "$APPS/$old.app"
-        done
-    done
+    remove_service "$name"
+    remove_launchers "$name"
     if [ $keep_profile -eq 1 ]; then
         for f in "$dir"/*; do
             [ "$(basename "$f")" = "profile" ] && continue
@@ -525,17 +922,22 @@ cmd_rm() {
 
 # ---------- main ----------
 
-[ "$(uname)" = "Darwin" ] || die "macOS only (v1)"
+detect_platform
 cmd="${1:-}"
 [ -n "$cmd" ] || usage 1
 shift
 case "$cmd" in
     add)           cmd_add "$@" ;;
     list)          cmd_list "$@" ;;
+    open)          cmd_open "$@" ;;
+    start)         cmd_start "$@" ;;
+    stop)          cmd_stop "$@" ;;
+    restart)       cmd_restart "$@" ;;
+    logs)          cmd_logs "$@" ;;
     update-config) cmd_update_config "$@" ;;
     doctor)        cmd_doctor "$@" ;;
     rm)            cmd_rm "$@" ;;
     version|--version) printf 'perbrowser %s\n' "$VERSION" ;;
     help|-h|--help) usage 0 ;;
-    *) die "unknown command '$cmd' (add|list|update-config|doctor|rm|version)" ;;
+    *) die "unknown command '$cmd' (add|list|open|start|stop|restart|logs|update-config|doctor|rm|version)" ;;
 esac

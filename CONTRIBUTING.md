@@ -7,13 +7,15 @@ that keep it that way are very welcome.
 ## Dev setup
 
 ```sh
-brew install shellcheck bats-core
+brew install shellcheck bats-core  # macOS
+# sudo apt-get install shellcheck bats  # Debian/Ubuntu
 shellcheck perbrowser   # must be clean
-bats tests/             # must pass. Runs offline against a fake $HOME
+bats tests/ < /dev/null # must pass. Runs offline against a fake $HOME
 ```
 
-The tests stub `launchctl`, `curl`, `lsof`, and `sleep`, so they never touch
-your real agents or the network. If you add behavior, add a test.
+The tests stub `launchctl`, `systemctl`, `curl`, `lsof`, `ss`, `open`, and
+`sleep`, so they never touch your real services or the network. If you add
+behavior, add a test.
 
 ## Ground rules
 
@@ -34,13 +36,9 @@ Roughly in order of demand:
    with `user.js` prefs (`network.proxy.*`, `media.peerconnection.*`)
    instead of command-line flags. Needs thought about tamper-resistance:
    prefs can be changed in-app, flags can't.
-2. **Linux support.** Same design, systemd user units instead of launchd,
-   `.desktop` entries instead of `.app` bundles. The script is structured
-   so platform bits (plist/app generation, `launchctl`) are isolated
-   functions.
-3. **More Chromium-family browsers** (Vivaldi, Arc, Opera): mostly a matter
-   of adding the app name mapping and testing the flags actually apply.
-4. **`doctor` checks**: more failure modes from the wild, each with a safe
+2. **More Chromium-family browsers** (Vivaldi, Arc, Opera): mostly a matter
+   of adding the app/binary name mapping and testing the flags actually apply.
+3. **`doctor` checks**: more failure modes from the wild, each with a safe
    auto-fix or a printed remedy.
 
 ## Reporting bugs

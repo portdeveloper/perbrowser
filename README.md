@@ -2,12 +2,13 @@
 
 **One VPN per browser.** Give a single browser its own WireGuard exit, with
 its own cookie jar, and DNS and WebRTC inside the tunnel. The rest of your
-Mac, and your other VPNs, stay untouched. No root, no kernel extensions.
+machine, and your other VPNs, stay untouched. Works on **macOS** and **Linux**.
+No root, no kernel extensions.
 
 ```sh
 brew install portdeveloper/tap/perbrowser
 perbrowser add sweden ~/Downloads/se-sto-wg-001.conf --browser brave
-# → launch "perbrowser - Sweden (Brave)" from Spotlight
+perbrowser open sweden
 ```
 
 Works with any WireGuard `.conf` that has a `PrivateKey` and an `Endpoint`:
@@ -16,11 +17,11 @@ This is not a Mullvad tool.
 
 ## Why
 
-macOS has no good app-level split tunneling:
+Per-app VPN split tunneling is still painful on desktop:
 
-- **VPN apps** tunnel your whole machine. Their split tunneling is absent or
-  exclude-only on macOS, and two VPN network extensions (say, Mullvad plus
-  Tailscale) fight over routes and DNS.
+- **VPN apps** tunnel your whole machine. On macOS split tunneling is absent
+  or exclude-only, and stacking two VPN network extensions (say, Mullvad plus
+  Tailscale) makes them fight over routes and DNS.
 - **Proxy extensions** leak WebRTC, share your normal browser's cookies, and
   need a proxy endpoint you still have to build yourself.
 - **VMs / separate user accounts** work, but are heavyweight and awkward.
@@ -35,21 +36,22 @@ command-line flags that a website can't undo.
 ## How it works
 
 ```
-normal apps ─────────────────► default route (Tailscale etc. untouched)
+normal apps ─────────────────────────► default route (Tailscale etc. untouched)
 
-sweden ── wireproxy (launchd) ── SOCKS5 127.0.0.1:1080 ── WireGuard/UDP ─► 🇸🇪
-us     ── wireproxy (launchd) ── SOCKS5 127.0.0.1:1081 ── WireGuard/UDP ─► 🇺🇸
+sweden ── wireproxy (launchd/systemd) ── SOCKS5 127.0.0.1:1080 ── WireGuard/UDP ─► SE
+us     ── wireproxy (launchd/systemd) ── SOCKS5 127.0.0.1:1081 ── WireGuard/UDP ─► US
 
-"perbrowser - Sweden (Brave)".app
+"perbrowser - Sweden (Brave)" (.app on macOS, .desktop on Linux)
                     →  brave --user-data-dir=…/sweden/profile
                              --proxy-server=socks5://127.0.0.1:1080
                              --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"
                              --force-webrtc-ip-handling-policy=disable_non_proxied_udp
 ```
 
-Each instance is fully independent: its own launchd-supervised tunnel
-process (restarts on failure and at login), its own port, its own browser
-profile, and its own Spotlight-launchable app in `~/Applications`.
+Each instance is fully independent: its own supervised tunnel process
+(`launchd` on macOS, `systemd --user` on Linux; restarts on failure and at
+login), its own port, its own browser profile, and its own launcher
+(`~/Applications` on macOS, `~/.local/share/applications` on Linux).
 
 These three flags do the leak prevention:
 
@@ -65,36 +67,42 @@ These three flags do the leak prevention:
 brew install portdeveloper/tap/perbrowser
 ```
 
-Or without Homebrew, because it's a single POSIX shell script:
+Or without Homebrew (macOS or Linux), because it's a single POSIX shell script:
 
 ```sh
 git clone https://github.com/portdeveloper/perbrowser && cd perbrowser
 ./perbrowser add …
 ```
 
-The only binary dependency, wireproxy, is downloaded on first `add` from its
-pinned release and verified against a hardcoded SHA256 before it ever runs.
+The only binary dependency, wireproxy (`v1.1.2`), is downloaded on first `add`
+for your OS/arch (`darwin_arm64`, `darwin_amd64`, `linux_arm64`, `linux_amd64`)
+and verified against a hardcoded SHA256 before it ever runs.
 
-**Requirements:** macOS (Apple Silicon or Intel), a Chromium-family browser
-(Brave, Chrome, Edge, Chromium), and a WireGuard `.conf` from your provider
-(e.g. Mullvad: account page → WireGuard configuration → download).
+**Requirements:** macOS (Apple Silicon or Intel) or Linux (`arm64` or `x86_64`
+with `systemd --user`), a Chromium-family browser (Brave, Chrome, Edge,
+Chromium), and a WireGuard `.conf` from your provider (e.g. Mullvad: account
+page -> WireGuard configuration -> download).
 
 ## Commands
 
 ```
 perbrowser add <name> <wg.conf> [--browser brave|chrome|edge|chromium]
-perbrowser list
+perbrowser list [--json]
+perbrowser open <name>
+perbrowser start|stop|restart <name>
+perbrowser logs <name> [-n <lines>] [-f]
 perbrowser update-config <name> <new.conf>
 perbrowser doctor [name]
 perbrowser rm <name> [--keep-profile]
 perbrowser version
 ```
 
-**`add`** builds the whole stack (tunnel daemon, launchd agent, launcher
-app), then proves it works by fetching your exit IP through the proxy. If
-real traffic doesn't flow, it fails loudly.
+**`add`** builds the whole stack (tunnel daemon, `launchd` agent or `systemd`
+user unit, launcher), then proves it works by fetching your exit IP through
+the proxy. If real traffic doesn't flow, it fails loudly.
 
-**`list`** shows every instance with a *live* tunnel check:
+**`list`** shows every instance with a *live* tunnel check (pass `--json` for
+scripting):
 
 ```
 NAME         BROWSER    PORT   AGENT       TUNNEL
@@ -102,27 +110,41 @@ sweden       brave      1080   running     185.65.135.1 SE
 us           chrome     1081   running     170.62.100.18 US
 ```
 
+**`open`** launches the instance's isolated browser directly from the terminal
+(and refuses to launch if its tunnel service is stopped).
+
+**`start` / `stop` / `restart`** pause or resume an instance's tunnel without
+touching its config or browser profile. `start` and `restart` re-verify live
+traffic before returning.
+
+**`logs`** prints the tail of an instance's `wireproxy.log` (`-n <lines>`,
+`-f` to follow).
+
 **`update-config`** is for key rotation (e.g. you deleted a device on your
 provider's dashboard): swap in the new `.conf`, restart, re-verify. The
 whole swap takes about 15 seconds.
 
-**`doctor`** checks each instance end to end: agent loaded, process
-running, port listening, file permissions, real traffic flowing, DNS
-through the tunnel, launcher flags intact. Safe fixes are applied
-automatically; destructive ones are printed for you to run. It exists
-because a rotated or deleted WireGuard key still *logs* handshakes, so
-every check ends in real traffic through the proxy.
+**`doctor`** checks each instance end to end:
+- file permissions (`700` dirs, `600` `wg.conf`)
+- installed `wireproxy` binary presence and SHA256 integrity against the recorded pin
+- `launchd` plist / `systemd` unit present and running
+- port listening and bound strictly to loopback (`127.0.0.1`)
+- real traffic and DNS resolution through the tunnel (handshake logs can look healthy when a key is rotated)
+- direct-IP vs. tunnel-IP leak check (fails if your proxied exit IP matches your host's direct IP)
+- launcher script / `.desktop` entry intact with all three leak-prevention flags
+
+Safe fixes are applied automatically; destructive ones are printed for you to run.
 
 ## Security posture
 
 - Your `.conf` (which contains a private key) is stored `chmod 600` in a
   `700` directory. `add` and `update-config` offer to delete the source
   file after copying it; a non-interactive run prints a reminder instead.
-- wireproxy is version-pinned and SHA256-verified; it is never auto-updated
-  silently. A bumped pin only takes effect on a fresh install, so delete
-  `~/.local/bin/wireproxy` to force a re-download.
-- The SOCKS5 listeners bind loopback only; nothing on your LAN can use
-  your tunnels.
+- wireproxy is version-pinned and SHA256-verified at install time, and its
+  installed binary SHA256 is recorded and re-checked by `doctor`. It is never
+  auto-updated silently.
+- The SOCKS5 listeners bind loopback only (`127.0.0.1`), verified in both
+  `wireproxy.conf` and the live socket table by `doctor`.
 - The whole tool is one auditable POSIX shell script, short enough to read
   before you run it.
 - It runs entirely as an unprivileged user process and never edits your
@@ -145,9 +167,6 @@ every check ends in real traffic through the proxy.
 **Firefox?** Out of scope for now. Firefox configures proxies through
 prefs, which needs a different and less tamper-proof mechanism. See [CONTRIBUTING](CONTRIBUTING.md).
 
-**Linux?** Planned, with the same design and systemd user units instead
-of launchd. Also in [CONTRIBUTING](CONTRIBUTING.md).
-
 **Can I route other apps through a tunnel?** Unofficially, yes: each
 instance is an ordinary SOCKS5 proxy on `127.0.0.1:<port>`, and anything
 that speaks SOCKS5 can use it: `curl --proxy socks5h://127.0.0.1:1080 …`,
@@ -161,19 +180,21 @@ which is where the flags apply.
 `--user-data-dir`; your regular browser, its cookies, and its traffic are
 untouched.
 
-**How do I verify there are no leaks?** In the VPN browser, visit
-[browserleaks.com/ip](https://browserleaks.com/ip). IP, DNS and WebRTC
-should all show the VPN exit, never your ISP.
+**How do I verify there are no leaks?** Run `perbrowser doctor <name>`, and in
+the VPN browser visit [browserleaks.com/ip](https://browserleaks.com/ip). IP,
+DNS and WebRTC should all show the VPN exit, never your ISP.
 
 **Why not my VPN app's split tunneling?** On macOS it usually doesn't
 exist, or it can only exclude apps from the tunnel. Either way it can't
 give the browser an isolated cookie jar.
 
+**Write-up:** [one VPN per browser](https://portdeveloper.github.io/articles/one-vpn-per-browser.html)
+
 ## Credit
 
 perbrowser manages instances of
 [wireproxy](https://github.com/windtf/wireproxy), which does the actual
-WireGuard-in-userspace work. This tool wires it to launchd and Chromium
+WireGuard-in-userspace work. This tool wires it to launchd/systemd and Chromium
 correctly, N times.
 
 ## License
